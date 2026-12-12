@@ -1,0 +1,177 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User preferences for AI provider and voice persona.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "preferredProvider": { "type": "string", "enum": ["gemini", "groq"] },
+        "preferredVoice": { "type": "string", "enum": ["Kore", "Puck", "Zephyr", "Fenrir", "Charon"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "preferredProvider", "preferredVoice", "createdAt", "updatedAt"]
+    },
+    "StoreProfile": {
+      "title": "StoreProfile",
+      "description": "Merchant storefront branding and WhatsApp/Facebook channel links.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "storeTagline": { "type": "string", "minLength": 0, "maxLength": 240 },
+        "currency": { "type": "string", "enum": ["EGP", "SAR", "USD"] },
+        "whatsappNumber": { "type": "string", "minLength": 0, "maxLength": 32 },
+        "facebookPageUrl": { "type": "string", "minLength": 0, "maxLength": 240 },
+        "messengerHandle": { "type": "string", "minLength": 0, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "storeName", "storeTagline", "currency", "whatsappNumber", "facebookPageUrl", "messengerHandle", "createdAt", "updatedAt"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "A catalog product showcased in the storefront.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "price": { "type": "number" },
+        "currency": { "type": "string", "enum": ["EGP", "SAR", "USD"] },
+        "stock": { "type": "integer" },
+        "sku": { "type": "string", "minLength": 0, "maxLength": 60 },
+        "description": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "hasLocalImage": { "type": "boolean" },
+        "staticImageUrl": { "type": "string", "minLength": 0, "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "name", "category", "price", "currency", "stock", "sku", "description", "hasLocalImage", "staticImageUrl", "createdAt", "updatedAt"]
+    },
+    "StoreOrder": {
+      "title": "StoreOrder",
+      "description": "A customer order placed from the storefront or social channels.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "customerPhone": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "customerAddress": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "channel": { "type": "string", "enum": ["storefront", "whatsapp", "facebook"] },
+        "status": { "type": "string", "enum": ["new", "confirmed", "shipped"] },
+        "totalAmount": { "type": "number" },
+        "currency": { "type": "string", "enum": ["EGP", "SAR", "USD"] },
+        "itemCount": { "type": "integer" },
+        "itemsSummary": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "customerName", "customerPhone", "customerAddress", "channel", "status", "totalAmount", "currency", "itemCount", "itemsSummary", "createdAt", "updatedAt"]
+    },
+    "CustomerInquiry": {
+      "title": "CustomerInquiry",
+      "description": "Customer messages from WhatsApp or Facebook with AI-drafted replies.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channel": { "type": "string", "enum": ["whatsapp", "facebook", "storefront"] },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "customerMessage": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "aiReply": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "status": { "type": "string", "enum": ["draft", "replied"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "channel", "customerName", "customerMessage", "aiReply", "status", "createdAt", "updatedAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "A persistent AI store assistant conversation thread owned by a user.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "provider": { "type": "string", "enum": ["gemini", "groq"] },
+        "model": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "messageCount": { "type": "integer" },
+        "lastMessagePreview": { "type": "string", "minLength": 0, "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "title", "provider", "model", "messageCount", "lastMessagePreview", "createdAt", "updatedAt"]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "An individual message within a store assistant conversation.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "conversationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["user", "assistant"] },
+        "text": { "type": "string", "minLength": 1, "maxLength": 20000 },
+        "provider": { "type": "string", "enum": ["gemini", "groq"] },
+        "model": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "conversationId", "ownerId", "role", "text", "provider", "model", "createdAt"]
+    },
+    "ImageRecord": {
+      "title": "ImageRecord",
+      "description": "Metadata record of an AI-generated image.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "prompt": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "refinedPrompt": { "type": "string", "minLength": 1, "maxLength": 1500 },
+        "engine": { "type": "string", "enum": ["flux-free", "gemini-svg-free"] },
+        "aspectRatio": { "type": "string", "enum": ["1:1", "16:9", "9:16", "4:3"] },
+        "style": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "prompt", "refinedPrompt", "engine", "aspectRatio", "style", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Per-user AI studio preferences."
+    },
+    "/storeProfiles/{userId}": {
+      "schema": { "$ref": "#/entities/StoreProfile" },
+      "description": "Merchant store configuration and Facebook/WhatsApp channel details."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Storefront catalog products."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/StoreOrder" },
+      "description": "Orders placed via storefront or social channels."
+    },
+    "/customerInquiries/{inquiryId}": {
+      "schema": { "$ref": "#/entities/CustomerInquiry" },
+      "description": "Customer inquiries and AI replies across WhatsApp, Facebook, and Storefront."
+    },
+    "/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "User-owned AI chat conversations."
+    },
+    "/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/Message" },
+      "description": "Messages belonging to a user-owned conversation."
+    },
+    "/imageHistory/{imageId}": {
+      "schema": { "$ref": "#/entities/ImageRecord" },
+      "description": "Metadata records for user-generated images."
+    }
+  }
+}

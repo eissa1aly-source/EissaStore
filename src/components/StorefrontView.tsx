@@ -1,0 +1,951 @@
+import React, { useMemo, useRef, useState } from 'react';
+import {
+  ShoppingBag,
+  Search,
+  Camera,
+  Plus,
+  X,
+  Check,
+  MessageCircle,
+  Share2,
+  Package,
+  Trash2,
+  Edit3,
+  AlertCircle,
+} from 'lucide-react';
+import {
+  type ProductItem,
+  type StoreProfileItem,
+  type StoreOrderItem,
+  type SocialChannel,
+  generateSafeId,
+} from '../lib/firebase';
+
+export interface CartEntry {
+  product: ProductItem;
+  quantity: number;
+}
+
+interface StorefrontViewProps {
+  storeProfile: StoreProfileItem;
+  products: ProductItem[];
+  cart: CartEntry[];
+  onAddToCart: (product: ProductItem, qty?: number) => void;
+  onUpdateCartQty: (productId: string, qty: number) => void;
+  onClearCart: () => void;
+  onSaveProduct: (
+    draft: Omit<ProductItem, 'createdAtMs' | 'updatedAtMs'>,
+    isNew: boolean,
+  ) => Promise<void>;
+  onDeleteProduct: (productId: string) => Promise<void>;
+  onPlaceOrder: (order: Omit<StoreOrderItem, 'createdAtMs' | 'updatedAtMs'>) => Promise<void>;
+  onOpenAssistant: () => void;
+}
+
+const CURRENCY_LABELS: Record<string, string> = {
+  EGP: 'ج.م',
+  SAR: 'ر.س',
+  USD: '$',
+};
+
+function formatPrice(price: number, currency: string): string {
+  const num = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }).format(price);
+  return `${num} ${CURRENCY_LABELS[currency] || currency}`;
+}
+
+export function StorefrontView({
+  storeProfile,
+  products,
+  cart,
+  onAddToCart,
+  onUpdateCartQty,
+  onClearCart,
+  onSaveProduct,
+  onDeleteProduct,
+  onPlaceOrder,
+  onOpenAssistant,
+}: StorefrontViewProps) {
+  const [selectedCategory, setSelectedCategory] = useState('الكل');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [activeProduct, setActiveProduct] = useState<ProductItem | null>(null);
+  const [detailQty, setDetailQty] = useState(1);
+
+  // Visual Search state
+  const [visualSearching, setVisualSearching] = useState(false);
+  const [visualResult, setVisualResult] = useState<{
+    detectedItem: string;
+    analysis: string;
+    matchedIds: string[];
+  } | null>(null);
+  const [visualError, setVisualError] = useState<string | null>(null);
+  const visualInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Cart & Checkout Drawer
+  const [cartOpen, setCartOpen] = useState(false);
+  const [checkoutName, setCheckoutName] = useState('');
+  const [checkoutPhone, setCheckoutPhone] = useState('');
+  const [checkoutAddress, setCheckoutAddress] = useState('');
+  const [checkoutChannel, setCheckoutChannel] = useState<SocialChannel>('storefront');
+  const [submittingOrder, setSubmittingOrder] = useState(false);
+  const [confirmedOrderId, setConfirmedOrderId] = useState<string | null>(null);
+
+  // Add / Edit Product Modal
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editingProduct, setEditingProduct] = useState<ProductItem | null>(null);
+  const [formName, setFormName] = useState('');
+  const [formCategory, setFormCategory] = useState('إلكترونيات');
+  const [formPrice, setFormPrice] = useState('');
+  const [formStock, setFormStock] = useState('10');
+  const [formSku, setFormSku] = useState('');
+  const [formDesc, setFormDesc] = useState('');
+  const [formImageDataUrl, setFormImageDataUrl] = useState<string | null>(null);
+  const [savingProduct, setSavingProduct] = useState(false);
+
+  const [justAddedId, setJustAddedId] = useState<string | null>(null);
+
+  const categories = useMemo(() => {
+    const set = new Set<string>(['الكل']);
+    products.forEach((p) => {
+      if (p.category.trim()) set.add(p.category.trim());
+    });
+    return Array.from(set);
+  }, [products]);
+
+  const filteredProducts = useMemo(() => {
+    return products.filter((p) => {
+      if (visualResult && visualResult.matchedIds.length > 0) {
+        if (!visualResult.matchedIds.includes(p.id)) return false;
+      }
+      if (selectedCategory !== 'الكل' && p.category !== selectedCategory) return false;
+      if (searchQuery.trim()) {
+        const q = searchQuery.trim().toLowerCase();
+        return (
+          p.name.toLowerCase().includes(q) ||
+          p.category.toLowerCase().includes(q) ||
+          p.sku.toLowerCase().includes(q) ||
+          p.description.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [products, selectedCategory, searchQuery, visualResult]);
+
+  const cartCount = cart.reduce((sum, item) => sum + item.quantity, 0);
+  const cartSubtotal = cart.reduce((sum, item) => sum + item.product.price * item.quantity, 0);
+
+  const getProductImageSrc = (p: ProductItem): string => {
+    return p.localImageDataUrl || p.staticImageUrl || '';
+  };
+
+  const buildWhatsappProductLink = (p: ProductItem): string => {
+    const cleanNum = storeProfile.whatsappNumber.replace(/[^\d]/g, '');
+    const msg = `مرحباً ${storeProfile.storeName}، أستفسر عن المنتج: ${p.name} (السعر: ${formatPrice(
+      p.price,
+      p.currency,
+    )})`;
+    return cleanNum
+      ? `https://wa.me/${cleanNum}?text=${encodeURIComponent(msg)}`
+      : `https://wa.me/?text=${encodeURIComponent(msg)}`;
+  };
+
+  const buildFacebookLink = (): string => {
+    if (storeProfile.messengerHandle.trim()) {
+      const handle = storeProfile.messengerHandle.trim().replace(/^@/, '');
+      return `https://m.me/${handle}`;
+    }
+    if (storeProfile.facebookPageUrl.trim()) {
+      return storeProfile.facebookPageUrl.trim();
+    }
+    return 'https://www.facebook.com';
+  };
+
+  const handleVisualSearchFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setVisualSearching(true);
+    setVisualError(null);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+      });
+      const base64 = dataUrl.split(',')[1] || '';
+
+      const res = await fetch('/api/store/visual-search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageBase64: base64,
+          mimeType: file.type || 'image/jpeg',
+          catalog: products.map((p) => ({
+            id: p.id,
+            name: p.name,
+            category: p.category,
+            price: p.price,
+            stock: p.stock,
+            description: p.description,
+          })),
+        }),
+      });
+      const data = (await res.json()) as {
+        detectedItem?: string;
+        analysis?: string;
+        matchedIds?: string[];
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || 'تعذر البحث بالصورة.');
+
+      setVisualResult({
+        detectedItem: data.detectedItem || '',
+        analysis: data.analysis || '',
+        matchedIds: Array.isArray(data.matchedIds) ? data.matchedIds : [],
+      });
+      setSelectedCategory('الكل');
+    } catch (err) {
+      setVisualError(err instanceof Error ? err.message : 'فشل البحث البصري.');
+    } finally {
+      setVisualSearching(false);
+    }
+  };
+
+  const openAddModal = () => {
+    setEditingProduct(null);
+    setFormName('');
+    setFormCategory('إلكترونيات');
+    setFormPrice('');
+    setFormStock('10');
+    setFormSku(`SKU-${Math.floor(1000 + Math.random() * 9000)}`);
+    setFormDesc('');
+    setFormImageDataUrl(null);
+    setEditorOpen(true);
+  };
+
+  const openEditModal = (p: ProductItem) => {
+    setEditingProduct(p);
+    setFormName(p.name);
+    setFormCategory(p.category);
+    setFormPrice(String(p.price));
+    setFormStock(String(p.stock));
+    setFormSku(p.sku);
+    setFormDesc(p.description);
+    setFormImageDataUrl(p.localImageDataUrl || null);
+    setEditorOpen(true);
+  };
+
+  const handleEditorImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result === 'string') {
+        setFormImageDataUrl(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleSubmitProduct = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!formName.trim() || savingProduct) return;
+    setSavingProduct(true);
+    try {
+      const id = editingProduct?.id || generateSafeId('prod');
+      await onSaveProduct(
+        {
+          id,
+          ownerId: editingProduct?.ownerId || 'guest',
+          name: formName.trim(),
+          category: formCategory.trim() || 'عام',
+          price: Math.max(0, Number(formPrice) || 0),
+          currency: storeProfile.currency,
+          stock: Math.max(0, Math.floor(Number(formStock) || 0)),
+          sku: formSku.trim(),
+          description: formDesc.trim() || formName.trim(),
+          hasLocalImage: Boolean(formImageDataUrl),
+          staticImageUrl: formImageDataUrl ? '' : editingProduct?.staticImageUrl || '',
+          localImageDataUrl: formImageDataUrl,
+        },
+        !editingProduct,
+      );
+      setEditorOpen(false);
+      setActiveProduct(null);
+    } finally {
+      setSavingProduct(false);
+    }
+  };
+
+  const handleQuickAdd = (p: ProductItem, qty = 1) => {
+    onAddToCart(p, qty);
+    setJustAddedId(p.id);
+    window.setTimeout(() => setJustAddedId((prev) => (prev === p.id ? null : prev)), 1200);
+  };
+
+  const handleCheckoutSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!checkoutName.trim() || !checkoutPhone.trim() || !checkoutAddress.trim() || cart.length === 0) {
+      return;
+    }
+    setSubmittingOrder(true);
+    try {
+      const orderId = generateSafeId('ord');
+      const summary = cart
+        .map((entry) => `${entry.product.name} × ${entry.quantity}`)
+        .join(' | ');
+      await onPlaceOrder({
+        id: orderId,
+        ownerId: 'guest',
+        customerName: checkoutName.trim(),
+        customerPhone: checkoutPhone.trim(),
+        customerAddress: checkoutAddress.trim(),
+        channel: checkoutChannel,
+        status: 'new',
+        totalAmount: cartSubtotal,
+        currency: storeProfile.currency,
+        itemCount: cartCount,
+        itemsSummary: summary,
+      });
+      setConfirmedOrderId(orderId);
+      onClearCart();
+      setCheckoutName('');
+      setCheckoutPhone('');
+      setCheckoutAddress('');
+    } finally {
+      setSubmittingOrder(false);
+    }
+  };
+
+  return (
+    <div className="bg-[#FAF9F6] dark:bg-[#0D1117] text-slate-900 dark:text-slate-100 flex-1">
+      <div className="max-w-[1440px] mx-auto px-4 sm:px-8 py-8 space-y-10">
+        {/* Storefront Hero Split */}
+        <section className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
+          <div className="lg:col-span-5 bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 rounded-2xl p-6 sm:p-8 flex flex-col justify-between gap-6">
+            <div className="space-y-4">
+              <div className="text-xs font-medium text-teal-700 dark:text-teal-400">
+                متجر ذكي متكامل · واتساب وفيسبوك · بحث بصري
+              </div>
+              <h1 className="text-3xl sm:text-4xl font-bold leading-tight text-slate-900 dark:text-slate-50">
+                {storeProfile.storeName}
+              </h1>
+              <p className="text-sm sm:text-base text-slate-600 dark:text-slate-400 leading-relaxed">
+                {storeProfile.storeTagline}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <a
+                href="#catalog-grid"
+                className="px-5 py-2.5 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-xl transition-colors whitespace-nowrap"
+              >
+                تصفح المنتجات
+              </a>
+              <button
+                type="button"
+                onClick={() => visualInputRef.current?.click()}
+                disabled={visualSearching}
+                className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-slate-800 dark:text-slate-200 bg-[#F3F1EC] dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 rounded-xl transition-colors whitespace-nowrap"
+              >
+                <Camera className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                {visualSearching ? 'جاري البحث بالصورة...' : 'ابحث بصورة داخل المتجر'}
+              </button>
+              <button
+                type="button"
+                onClick={onOpenAssistant}
+                className="text-sm font-medium text-teal-700 dark:text-teal-400 hover:underline px-2 py-2 whitespace-nowrap"
+              >
+                رفع ملفات للمساعد الذكي
+              </button>
+            </div>
+          </div>
+
+          <div className="lg:col-span-7 rounded-2xl overflow-hidden border border-stone-200 dark:border-slate-800 bg-[#F3F1EC] dark:bg-slate-900 min-h-[280px]">
+            <img
+              src="/src/assets/images/store_hero_showcase_1797042310645.jpg"
+              alt={storeProfile.storeName}
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-cover"
+            />
+          </div>
+        </section>
+
+        {/* Hidden input for direct Visual Search */}
+        <input
+          ref={visualInputRef}
+          type="file"
+          accept="image/*"
+          onChange={handleVisualSearchFile}
+          className="hidden"
+        />
+
+        {/* Storefront Toolbar: Categories, Search, Visual Search, Add Product & Bag */}
+        <section id="catalog-grid" className="space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-stone-200 dark:border-slate-800">
+            <div className="flex items-center gap-1 p-1 bg-stone-200/70 dark:bg-slate-800 rounded-xl overflow-x-auto max-w-full">
+              {categories.map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setSelectedCategory(cat)}
+                  className={`px-3.5 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                    selectedCategory === cat
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  }`}
+                >
+                  {cat}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 flex-1 justify-end">
+              <div className="relative min-w-[210px] flex-1 sm:flex-initial">
+                <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="ابحث بالاسم أو التصنيف..."
+                  className="w-full pr-9 pl-3 py-2 text-xs sm:text-sm bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 rounded-xl focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={() => visualInputRef.current?.click()}
+                disabled={visualSearching}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl transition-colors whitespace-nowrap"
+              >
+                <Camera className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                بحث بصورة
+              </button>
+
+              <button
+                type="button"
+                onClick={openAddModal}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl transition-colors whitespace-nowrap"
+              >
+                <Plus className="w-4 h-4" />
+                منتج جديد
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmedOrderId(null);
+                  setCartOpen(true);
+                }}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-xl transition-colors whitespace-nowrap tabular-nums"
+              >
+                <ShoppingBag className="w-4 h-4" />
+                السلة ({cartCount})
+              </button>
+            </div>
+          </div>
+
+          {/* Visual Search Result Banner */}
+          {visualError && (
+            <div className="p-4 bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 rounded-xl flex items-center justify-between gap-3 text-xs text-rose-800 dark:text-rose-200">
+              <div className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{visualError}</span>
+              </div>
+              <button type="button" onClick={() => setVisualError(null)}>
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {visualResult && (
+            <div className="p-4 bg-white dark:bg-[#161B22] border border-teal-600/40 rounded-xl flex flex-wrap items-center justify-between gap-4">
+              <div className="space-y-1">
+                <div className="text-xs font-semibold text-teal-700 dark:text-teal-400">
+                  نتيجة البحث البصري: {visualResult.detectedItem}
+                </div>
+                <p className="text-sm text-slate-700 dark:text-slate-300">{visualResult.analysis}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setVisualResult(null)}
+                className="px-3 py-1.5 text-xs font-medium bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 rounded-lg whitespace-nowrap"
+              >
+                عرض جميع المنتجات
+              </button>
+            </div>
+          )}
+
+          {/* Product Grid */}
+          {filteredProducts.length === 0 ? (
+            <div className="bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 rounded-2xl p-12 text-center space-y-3">
+              <Package className="w-8 h-8 text-slate-400 mx-auto" />
+              <h2 className="text-base font-bold">لا توجد منتجات مطابقة للبحث</h2>
+              <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                يمكنك مسح فلاتر البحث أو إضافة منتج جديد يدوياً أو عبر رفع صورة/ملف للمساعد الذكي.
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+              {filteredProducts.map((product) => {
+                const imgSrc = getProductImageSrc(product);
+                return (
+                  <article
+                    key={product.id}
+                    className="group bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 rounded-2xl overflow-hidden flex flex-col transition-transform duration-200 hover:-translate-y-0.5"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDetailQty(1);
+                        setActiveProduct(product);
+                      }}
+                      className="aspect-[4/3] bg-[#F3F1EC] dark:bg-slate-950 overflow-hidden w-full text-right"
+                    >
+                      {imgSrc ? (
+                        <img
+                          src={imgSrc}
+                          alt={product.name}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
+                        />
+                      ) : (
+                        <div className="w-full h-full flex flex-col items-center justify-center p-6 text-slate-400 gap-2">
+                          <Package className="w-8 h-8" />
+                          <span className="text-xs">{product.category}</span>
+                        </div>
+                      )}
+                    </button>
+
+                    <div className="p-5 flex-1 flex flex-col justify-between gap-4">
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                          <span>{product.category}</span>
+                          <span>
+                            {product.stock > 0 ? `متوفر (${product.stock})` : 'نفد المخزون'}
+                          </span>
+                        </div>
+                        <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 line-clamp-1">
+                          {product.name}
+                        </h3>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 line-clamp-2 leading-relaxed">
+                          {product.description}
+                        </p>
+                      </div>
+
+                      <div className="pt-3 border-t border-stone-100 dark:border-slate-800 flex items-center justify-between gap-3">
+                        <span className="text-base font-bold text-slate-900 dark:text-slate-50 tabular-nums">
+                          {formatPrice(product.price, product.currency)}
+                        </span>
+
+                        <div className="flex items-center gap-2">
+                          <a
+                            href={buildWhatsappProductLink(product)}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="p-2 text-slate-600 dark:text-slate-300 hover:text-teal-700 dark:hover:text-teal-400 bg-stone-100 dark:bg-slate-800 rounded-lg transition-colors"
+                            title="استفسار واتساب"
+                            aria-label="استفسار واتساب"
+                          >
+                            <MessageCircle className="w-4 h-4" />
+                          </a>
+                          <button
+                            type="button"
+                            disabled={product.stock === 0}
+                            onClick={() => handleQuickAdd(product, 1)}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-40 rounded-lg transition-colors whitespace-nowrap"
+                          >
+                            {justAddedId === product.id ? (
+                              <>
+                                <Check className="w-3.5 h-3.5" />
+                                أضيف
+                              </>
+                            ) : (
+                              'أضف للسلة'
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* Product Detail Modal */}
+      {activeProduct && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 rounded-2xl max-w-3xl w-full overflow-hidden grid grid-cols-1 md:grid-cols-2">
+            <div className="bg-[#F3F1EC] dark:bg-slate-950 aspect-[4/3] md:aspect-auto flex items-center justify-center">
+              {getProductImageSrc(activeProduct) ? (
+                <img
+                  src={getProductImageSrc(activeProduct)}
+                  alt={activeProduct.name}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <Package className="w-12 h-12 text-slate-400" />
+              )}
+            </div>
+
+            <div className="p-6 flex flex-col justify-between gap-6">
+              <div className="space-y-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                    {activeProduct.category}
+                    {activeProduct.sku ? ` · ${activeProduct.sku}` : ''}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveProduct(null)}
+                    className="p-1 text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                    aria-label="إغلاق"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                <h2 className="text-xl font-bold text-slate-900 dark:text-slate-50">
+                  {activeProduct.name}
+                </h2>
+                <div className="text-2xl font-bold text-teal-700 dark:text-teal-400 tabular-nums">
+                  {formatPrice(activeProduct.price, activeProduct.currency)}
+                </div>
+                <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                  {activeProduct.description}
+                </p>
+                <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                  المخزون المتاح: {activeProduct.stock} قطعة
+                </div>
+              </div>
+
+              <div className="space-y-3 pt-4 border-t border-stone-100 dark:border-slate-800">
+                <div className="flex items-center gap-3">
+                  <div className="flex items-center border border-stone-200 dark:border-slate-700 rounded-lg">
+                    <button
+                      type="button"
+                      onClick={() => setDetailQty((q) => Math.max(1, q - 1))}
+                      className="px-3 py-2 text-sm hover:bg-stone-100 dark:hover:bg-slate-800"
+                    >
+                      -
+                    </button>
+                    <span className="px-3 text-sm font-medium tabular-nums">{detailQty}</span>
+                    <button
+                      type="button"
+                      onClick={() => setDetailQty((q) => Math.min(Math.max(1, activeProduct.stock), q + 1))}
+                      className="px-3 py-2 text-sm hover:bg-stone-100 dark:hover:bg-slate-800"
+                    >
+                      +
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={activeProduct.stock === 0}
+                    onClick={() => {
+                      handleQuickAdd(activeProduct, detailQty);
+                      setActiveProduct(null);
+                      setCartOpen(true);
+                    }}
+                    className="flex-1 py-2.5 px-4 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-40 rounded-xl transition-colors"
+                  >
+                    إضافة للسلة
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <a
+                    href={buildWhatsappProductLink(activeProduct)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-medium bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 rounded-lg transition-colors"
+                  >
+                    <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
+                    طلب عبر واتساب
+                  </a>
+                  <a
+                    href={buildFacebookLink()}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-medium bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 rounded-lg transition-colors"
+                  >
+                    <Share2 className="w-3.5 h-3.5 text-blue-600" />
+                    مراسلة فيسبوك
+                  </a>
+                </div>
+
+                <div className="flex items-center justify-between pt-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => openEditModal(activeProduct)}
+                    className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                    تعديل المنتج
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await onDeleteProduct(activeProduct.id);
+                      setActiveProduct(null);
+                    }}
+                    className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400 hover:underline"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    حذف من المتجر
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Add / Edit Product Modal */}
+      {editorOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
+          <form
+            onSubmit={handleSubmitProduct}
+            className="bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 rounded-2xl max-w-lg w-full p-6 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-lg font-bold">
+                {editingProduct ? 'تعديل بيانات المنتج' : 'إضافة منتج جديد للمتجر'}
+              </h2>
+              <button type="button" onClick={() => setEditorOpen(false)}>
+                <X className="w-5 h-5 text-slate-400" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium mb-1">اسم المنتج</label>
+                <input
+                  required
+                  type="text"
+                  value={formName}
+                  onChange={(e) => setFormName(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 rounded-lg"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium mb-1">التصنيف</label>
+                  <input
+                    required
+                    type="text"
+                    value={formCategory}
+                    onChange={(e) => setFormCategory(e.target.value)}
+                    className="w-full px-3 py-2 text-sm bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium mb-1">رمز المنتج (SKU)</label>
+                  <input
+                    type="text"
+                    value={formSku}
+                    onChange={(e) => setFormSku(e.target.value)}
+                    className="w-full px-3 py-2 text-sm font-mono bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 rounded-lg"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium mb-1">
+                    السعر ({CURRENCY_LABELS[storeProfile.currency]})
+                  </label>
+                  <input
+                    required
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={formPrice}
+                    onChange={(e) => setFormPrice(e.target.value)}
+                    className="w-full px-3 py-2 text-sm tabular-nums bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium mb-1">المخزون</label>
+                  <input
+                    required
+                    type="number"
+                    min="0"
+                    value={formStock}
+                    onChange={(e) => setFormStock(e.target.value)}
+                    className="w-full px-3 py-2 text-sm tabular-nums bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 rounded-lg"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium mb-1">الوصف</label>
+                <textarea
+                  rows={3}
+                  required
+                  value={formDesc}
+                  onChange={(e) => setFormDesc(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 rounded-lg"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium mb-1">صورة المنتج</label>
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={handleEditorImageUpload}
+                  className="w-full text-xs text-slate-600 dark:text-slate-300"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditorOpen(false)}
+                className="px-4 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 bg-stone-100 dark:bg-slate-800 rounded-lg"
+              >
+                إلغاء
+              </button>
+              <button
+                type="submit"
+                disabled={savingProduct}
+                className="px-5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg"
+              >
+                {savingProduct ? 'جاري الحفظ...' : 'حفظ المنتج'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Slide-Over Cart & COD Checkout Drawer */}
+      {cartOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex justify-end">
+          <div className="bg-white dark:bg-[#161B22] w-full max-w-md h-full flex flex-col border-r border-stone-200 dark:border-slate-800">
+            <div className="p-5 border-b border-stone-200 dark:border-slate-800 flex items-center justify-between">
+              <h2 className="text-lg font-bold tabular-nums">سلة التسوق ({cartCount})</h2>
+              <button type="button" onClick={() => setCartOpen(false)}>
+                <X className="w-5 h-5 text-slate-400" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-5">
+              {confirmedOrderId ? (
+                <div className="p-6 bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 rounded-xl space-y-3 text-center">
+                  <Check className="w-8 h-8 text-emerald-600 mx-auto" />
+                  <h3 className="text-base font-bold">تم تأكيد الطلب بنجاح</h3>
+                  <p className="text-xs font-mono text-slate-600 dark:text-slate-300">
+                    رقم الطلب: {confirmedOrderId}
+                  </p>
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
+                    تم حفظ الطلب في سجل المتجر بنجاح وجارٍ تجهيزه للشحن.
+                  </p>
+                </div>
+              ) : cart.length === 0 ? (
+                <div className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
+                  سلة التسوق فارغة حالياً.
+                </div>
+              ) : (
+                <>
+                  <div className="space-y-3">
+                    {cart.map(({ product, quantity }) => (
+                      <div
+                        key={product.id}
+                        className="flex items-center justify-between gap-3 p-3 bg-stone-50 dark:bg-slate-900 rounded-xl border border-stone-200 dark:border-slate-800"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="text-sm font-semibold truncate">{product.name}</p>
+                          <p className="text-xs text-slate-500 tabular-nums mt-0.5">
+                            {formatPrice(product.price, product.currency)}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => onUpdateCartQty(product.id, quantity - 1)}
+                            className="w-7 h-7 rounded-md bg-white dark:bg-slate-800 border border-stone-200 dark:border-slate-700 text-sm"
+                          >
+                            -
+                          </button>
+                          <span className="text-xs font-medium tabular-nums w-5 text-center">
+                            {quantity}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => onUpdateCartQty(product.id, quantity + 1)}
+                            className="w-7 h-7 rounded-md bg-white dark:bg-slate-800 border border-stone-200 dark:border-slate-700 text-sm"
+                          >
+                            +
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <form onSubmit={handleCheckoutSubmit} className="space-y-3 pt-4 border-t border-stone-200 dark:border-slate-800">
+                    <h3 className="text-sm font-bold">بيانات التوصيل (الدفع عند الاستلام)</h3>
+                    <input
+                      required
+                      type="text"
+                      value={checkoutName}
+                      onChange={(e) => setCheckoutName(e.target.value)}
+                      placeholder="الاسم الكامل"
+                      className="w-full px-3 py-2 text-sm bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 rounded-lg"
+                    />
+                    <input
+                      required
+                      type="tel"
+                      value={checkoutPhone}
+                      onChange={(e) => setCheckoutPhone(e.target.value)}
+                      placeholder="رقم الهاتف / الواتساب"
+                      className="w-full px-3 py-2 text-sm bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 rounded-lg"
+                    />
+                    <input
+                      required
+                      type="text"
+                      value={checkoutAddress}
+                      onChange={(e) => setCheckoutAddress(e.target.value)}
+                      placeholder="العنوان بالتفصيل"
+                      className="w-full px-3 py-2 text-sm bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 rounded-lg"
+                    />
+                    <select
+                      value={checkoutChannel}
+                      onChange={(e) => setCheckoutChannel(e.target.value as SocialChannel)}
+                      className="w-full px-3 py-2 text-xs bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 rounded-lg"
+                    >
+                      <option value="storefront">طلب من المتجر الإلكتروني</option>
+                      <option value="whatsapp">متابعة التأكيد عبر واتساب</option>
+                      <option value="facebook">متابعة التأكيد عبر فيسبوك</option>
+                    </select>
+
+                    <div className="flex items-center justify-between pt-2 text-sm font-bold tabular-nums">
+                      <span>الإجمالي</span>
+                      <span>{formatPrice(cartSubtotal, storeProfile.currency)}</span>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={submittingOrder}
+                      className="w-full py-2.5 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-xl transition-colors"
+                    >
+                      {submittingOrder ? 'جاري تسجيل الطلب...' : 'تأكيد الطلب الآن'}
+                    </button>
+                  </form>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

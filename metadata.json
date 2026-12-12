@@ -1,0 +1,6 @@
+{
+  "name": "أثير AI — مساعد ذكاء اصطناعي مجاني",
+  "description": "منصة ذكاء اصطناعي مجانية تدعم المحادثة عبر Groq وGemini، التفاعل الصوتي، وتوليد الصور مع حفظ المحادثات في Firebase Firestore.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
