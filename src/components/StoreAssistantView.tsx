@@ -64,6 +64,8 @@ interface RichAssistantMessage extends ChatMessageItem {
 }
 
 interface StoreAssistantViewProps {
+  isAdmin: boolean;
+  adminToken: string | null;
   user: User | null;
   authReady: boolean;
   firestoreConnected: boolean;
@@ -85,11 +87,18 @@ interface StoreAssistantViewProps {
   onOpenStorefront: () => void;
 }
 
-const STARTER_PROMPTS = [
+const ADMIN_STARTER_PROMPTS = [
   'اقترح لي خطة لتنظيم أقسام المتجر وتسعير المنتجات لزيادة المبيعات.',
   'اكتب رداً احترافياً لعميل يسأل عن الشحن والضمان عبر واتساب.',
   'حلّل منتجات متجري الحالية واقترح وصفاً تسويقياً أقوى لها.',
   'كيف أرفع ملف قائمة منتجات أو فيديو لشرح منتج وتنظيمه تلقائياً؟',
+];
+
+const CUSTOMER_STARTER_PROMPTS = [
+  'ما هي المنتجات المتوفرة حالياً في المتجر وأسعارها؟',
+  'كيف أبحث عن منتج باستخدام صورة من جهازي؟',
+  'أريد ترشيحاً لمنتج عملي ومناسب كهدية من المتجر.',
+  'ما تفاصيل الطلب والتوصيل والتواصل عبر واتساب أو فيسبوك؟',
 ];
 
 const VOICE_OPTIONS: Array<{ id: VoiceName; label: string }> = [
@@ -116,6 +125,8 @@ function formatDuration(seconds: number): string {
 }
 
 export function StoreAssistantView({
+  isAdmin,
+  adminToken,
   user,
   authReady,
   firestoreConnected,
@@ -346,7 +357,81 @@ export function StoreAssistantView({
     }
   };
 
-  // Handle Image Upload -> Ask User: Add to Store OR Search in Store!
+  const runVisualSearch = async (target: PendingImageDecision) => {
+    setAnalyzingMedia(true);
+    setErrorMsg(null);
+
+    try {
+      const { convId, currentMsgs } = await ensureActiveConv(`بحث بصورة: ${target.fileName}`);
+
+      const userMsg: RichAssistantMessage = {
+        id: generateSafeId('msg'),
+        conversationId: convId,
+        ownerId: user?.uid || 'guest',
+        role: 'user',
+        text: `تم رفع صورة (${target.fileName}) للبحث عن منتج مشابه في المتجر.`,
+        provider: 'gemini',
+        model: 'gemini-4-hydrogen',
+        createdAtMs: Date.now(),
+        attachedImageDataUrl: target.dataUrl,
+      };
+      await appendMessage(convId, userMsg, currentMsgs.length + 1);
+
+      const res = await fetch('/api/store/visual-search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageBase64: target.base64,
+          mimeType: target.mimeType,
+          catalog: products.map((p) => ({
+            id: p.id,
+            name: p.name,
+            category: p.category,
+            price: p.price,
+            stock: p.stock,
+            description: p.description,
+          })),
+        }),
+      });
+      const data = (await res.json()) as {
+        found?: boolean;
+        detectedItem?: string;
+        analysis?: string;
+        matchedIds?: string[];
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || 'تعذر البحث في المتجر.');
+
+      const matchedIds = Array.isArray(data.matchedIds) ? data.matchedIds : [];
+      const matched = products.filter((p) => matchedIds.includes(p.id));
+      const found = Boolean(data.found) && matched.length > 0;
+
+      const assistantText = found
+        ? `تم العثور على منتجات مطابقة في المتجر (${data.detectedItem || 'المنتج'}):\n\n${data.analysis || ''}`
+        : `هذا المنتج غير موجود في المتجر حالياً.\n\nما يظهر في الصورة: ${
+            data.detectedItem || 'غير محدد'
+          }\n${data.analysis || 'لم نعثر على منتج مطابق أو مشابه في كتالوج المتجر.'}`;
+
+      const assistantMsg: RichAssistantMessage = {
+        id: generateSafeId('msg'),
+        conversationId: convId,
+        ownerId: user?.uid || 'guest',
+        role: 'assistant',
+        text: assistantText,
+        provider: 'gemini',
+        model: 'gemini-4-hydrogen',
+        createdAtMs: Date.now(),
+        matchedProducts: found ? matched : [],
+      };
+      await appendMessage(convId, assistantMsg, currentMsgs.length + 2);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'تعذر البحث بالصورة.');
+    } finally {
+      setAnalyzingMedia(false);
+    }
+  };
+
+  // Handle Image Upload: Customers search immediately; Admin chooses Add vs Search
   const handleImageFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -360,35 +445,48 @@ export function StoreAssistantView({
       reader.readAsDataURL(file);
     });
 
-    setPendingImage({
+    const target: PendingImageDecision = {
       fileName: file.name,
       mimeType: file.type || 'image/jpeg',
       dataUrl,
       base64: dataUrl.split(',')[1] || '',
-    });
+    };
+
+    if (!isAdmin) {
+      await runVisualSearch(target);
+      return;
+    }
+
+    setPendingImage(target);
   };
 
   const handleImageDecision = async (choice: 'add-to-store' | 'search-store') => {
     if (!pendingImage || analyzingMedia) return;
     const target = pendingImage;
     setPendingImage(null);
+
+    if (choice === 'search-store' || !isAdmin) {
+      await runVisualSearch(target);
+      return;
+    }
+
+    if (!adminToken) {
+      setErrorMsg('هذه الصلاحية متاحة للأدمن فقط. يرجى تسجيل دخول الأدمن.');
+      return;
+    }
+
     setAnalyzingMedia(true);
     setErrorMsg(null);
 
     try {
-      const { convId, currentMsgs } = await ensureActiveConv(
-        choice === 'add-to-store' ? `إضافة منتج: ${target.fileName}` : `بحث بصورة: ${target.fileName}`,
-      );
+      const { convId, currentMsgs } = await ensureActiveConv(`إضافة منتج: ${target.fileName}`);
 
       const userMsg: RichAssistantMessage = {
         id: generateSafeId('msg'),
         conversationId: convId,
         ownerId: user?.uid || 'guest',
         role: 'user',
-        text:
-          choice === 'add-to-store'
-            ? `تم رفع صورة (${target.fileName}) لإضافتها كمنتج جديد في المتجر.`
-            : `تم رفع صورة (${target.fileName}) للبحث عن منتج مشابه في المتجر.`,
+        text: `تم رفع صورة (${target.fileName}) لإضافتها كمنتج جديد في المتجر.`,
         provider: 'gemini',
         model: 'gemini-4-hydrogen',
         createdAtMs: Date.now(),
@@ -396,77 +494,40 @@ export function StoreAssistantView({
       };
       await appendMessage(convId, userMsg, currentMsgs.length + 1);
 
-      if (choice === 'add-to-store') {
-        const res = await fetch('/api/store/analyze-media', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            mediaBase64: target.base64,
-            mimeType: target.mimeType,
-            fileName: target.fileName,
-            currency: storeProfile.currency,
-            prompt: 'حلل صورة المنتج واقترح اسماً وتصنيفاً وسعراً ووصفاً جاهزاً للنشر في المتجر.',
-          }),
-        });
-        const data = (await res.json()) as {
-          summary?: string;
-          products?: ExtractedProductDraft[];
-          error?: string;
-        };
-        if (!res.ok) throw new Error(data.error || 'تعذر تحليل الصورة.');
+      const res = await fetch('/api/store/analyze-media', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          mediaBase64: target.base64,
+          mimeType: target.mimeType,
+          fileName: target.fileName,
+          currency: storeProfile.currency,
+          prompt: 'حلل صورة المنتج واقترح اسماً وتصنيفاً وسعراً ووصفاً جاهزاً للنشر في المتجر.',
+        }),
+      });
+      const data = (await res.json()) as {
+        summary?: string;
+        products?: ExtractedProductDraft[];
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || 'تعذر تحليل الصورة.');
 
-        const assistantMsg: RichAssistantMessage = {
-          id: generateSafeId('msg'),
-          conversationId: convId,
-          ownerId: user?.uid || 'guest',
-          role: 'assistant',
-          text: data.summary || 'جهّزت لك بيانات المنتج من الصورة، راجعها واضغط نشر للمتجر:',
-          provider: 'gemini',
-          model: 'gemini-4-hydrogen',
-          createdAtMs: Date.now(),
-          extractedProducts: data.products || [],
-          attachedImageDataUrl: target.dataUrl,
-        };
-        await appendMessage(convId, assistantMsg, currentMsgs.length + 2);
-      } else {
-        const res = await fetch('/api/store/visual-search', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            imageBase64: target.base64,
-            mimeType: target.mimeType,
-            catalog: products.map((p) => ({
-              id: p.id,
-              name: p.name,
-              category: p.category,
-              price: p.price,
-              stock: p.stock,
-              description: p.description,
-            })),
-          }),
-        });
-        const data = (await res.json()) as {
-          detectedItem?: string;
-          analysis?: string;
-          matchedIds?: string[];
-          error?: string;
-        };
-        if (!res.ok) throw new Error(data.error || 'تعذر البحث في المتجر.');
-
-        const matched = products.filter((p) => (data.matchedIds || []).includes(p.id));
-        const assistantMsg: RichAssistantMessage = {
-          id: generateSafeId('msg'),
-          conversationId: convId,
-          ownerId: user?.uid || 'guest',
-          role: 'assistant',
-          text: `تم التعرف على: ${data.detectedItem || 'المنتج'}\n\n${data.analysis || ''}`,
-          provider: 'gemini',
-          model: 'gemini-4-hydrogen',
-          createdAtMs: Date.now(),
-          matchedProducts: matched,
-        };
-        await appendMessage(convId, assistantMsg, currentMsgs.length + 2);
-      }
+      const assistantMsg: RichAssistantMessage = {
+        id: generateSafeId('msg'),
+        conversationId: convId,
+        ownerId: user?.uid || 'guest',
+        role: 'assistant',
+        text: data.summary || 'جهّزت لك بيانات المنتج من الصورة، راجعها واضغط نشر للمتجر:',
+        provider: 'gemini',
+        model: 'gemini-4-hydrogen',
+        createdAtMs: Date.now(),
+        extractedProducts: data.products || [],
+        attachedImageDataUrl: target.dataUrl,
+      };
+      await appendMessage(convId, assistantMsg, currentMsgs.length + 2);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر معالجة الصورة.');
     } finally {
@@ -474,7 +535,7 @@ export function StoreAssistantView({
     }
   };
 
-  // Handle Video, Audio File, or Document (CSV/TXT/JSON/PDF) Upload
+  // Handle Video, Audio File, or Document (CSV/TXT/JSON/PDF) Upload (Admin Only)
   const handleGeneralMediaSelected = async (
     e: React.ChangeEvent<HTMLInputElement>,
     kind: 'video' | 'audio' | 'document',
@@ -482,6 +543,10 @@ export function StoreAssistantView({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    if (!isAdmin || !adminToken) {
+      setErrorMsg('رفع الفيديوهات والملفات لإدارة المتجر متاح للأدمن فقط.');
+      return;
+    }
     setErrorMsg(null);
 
     if (file.size > 16 * 1024 * 1024) {
@@ -528,7 +593,10 @@ export function StoreAssistantView({
 
       const res = await fetch('/api/store/analyze-media', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
         body: JSON.stringify({
           mediaBase64,
           mimeType: file.type || (kind === 'video' ? 'video/mp4' : kind === 'audio' ? 'audio/mp3' : 'application/pdf'),
@@ -566,7 +634,7 @@ export function StoreAssistantView({
   };
 
   const handlePublishExtracted = async (convId: string, msg: RichAssistantMessage) => {
-    if (!msg.extractedProducts || msg.extractedProducts.length === 0 || publishingMsgId) return;
+    if (!isAdmin || !msg.extractedProducts || msg.extractedProducts.length === 0 || publishingMsgId) return;
     setPublishingMsgId(msg.id);
     try {
       await onPublishProducts(
@@ -789,7 +857,7 @@ export function StoreAssistantView({
               className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-xl transition-colors whitespace-nowrap"
             >
               <Plus className="w-4 h-4" />
-              جلسة إدارة جديدة
+              {isAdmin ? 'جلسة إدارة جديدة' : 'محادثة تسوق جديدة'}
             </button>
             <button
               type="button"
@@ -820,7 +888,9 @@ export function StoreAssistantView({
             </div>
           ) : filteredConversations.length === 0 ? (
             <div className="px-3 py-8 text-center text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-              ارفع صورة أو فيديو أو ملف منتجات أو صوت لتنظيم متجرك فوراً.
+              {isAdmin
+                ? 'ارفع صورة أو فيديو أو ملف منتجات أو صوت لتنظيم متجرك فوراً.'
+                : 'ارفع صورة لأي منتج للبحث عنه في المتجر أو اسأل المساعد الذكي.'}
             </div>
           ) : (
             filteredConversations.map((conv) => (
@@ -1013,59 +1083,89 @@ export function StoreAssistantView({
               <div className="py-8 space-y-8">
                 <div className="space-y-3">
                   <h1 className="text-2xl sm:text-3xl font-bold text-slate-900 dark:text-slate-50">
-                    مساعد إدارة المتجر متعدد الوسائط
+                    {isAdmin
+                      ? 'مساعد إدارة المتجر متعدد الوسائط'
+                      : 'مساعد التسوق والبحث بالصورة'}
                   </h1>
                   <p className="text-sm sm:text-base text-slate-600 dark:text-slate-400 leading-relaxed max-w-2xl">
-                    ارفع صورة منتج، فيديو شرح، ملف صوتي، أو ملف كتالوج (CSV / PDF / TXT). عند رفع أي صورة
-                    سأسألك أولاً: هل هي للإضافة في المتجر أم للبحث عن منتج مشابه؟
+                    {isAdmin
+                      ? 'ارفع صورة منتج، فيديو شرح، ملف صوتي، أو ملف كتالوج (CSV / PDF / TXT). عند رفع أي صورة سأسألك أولاً: هل هي للإضافة في المتجر أم للبحث عن منتج مشابه؟'
+                      : 'يمكنك سؤال المساعد عن أي منتج في المتجر، أو رفع صورة لمنتج للبحث عنه في الكتالوج ومعرفة هل هو متوفر أم غير موجود.'}
                   </p>
                 </div>
 
                 {/* Quick Media Upload Cards */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                  <button
-                    type="button"
-                    onClick={() => imageUploadRef.current?.click()}
-                    className="p-4 bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl text-right space-y-2 transition-colors"
-                  >
-                    <ImageIcon className="w-5 h-5 text-teal-700 dark:text-teal-400" />
-                    <div className="text-sm font-semibold">رفع صورة</div>
-                    <p className="text-xs text-slate-500">إضافة منتج أو بحث بصري</p>
-                  </button>
+                {isAdmin ? (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    <button
+                      type="button"
+                      onClick={() => imageUploadRef.current?.click()}
+                      className="p-4 bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl text-right space-y-2 transition-colors"
+                    >
+                      <ImageIcon className="w-5 h-5 text-teal-700 dark:text-teal-400" />
+                      <div className="text-sm font-semibold">رفع صورة</div>
+                      <p className="text-xs text-slate-500">إضافة منتج أو بحث بصري</p>
+                    </button>
 
-                  <button
-                    type="button"
-                    onClick={() => videoUploadRef.current?.click()}
-                    className="p-4 bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl text-right space-y-2 transition-colors"
-                  >
-                    <Video className="w-5 h-5 text-teal-700 dark:text-teal-400" />
-                    <div className="text-sm font-semibold">رفع فيديو</div>
-                    <p className="text-xs text-slate-500">استخراج مواصفات المنتج</p>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => videoUploadRef.current?.click()}
+                      className="p-4 bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl text-right space-y-2 transition-colors"
+                    >
+                      <Video className="w-5 h-5 text-teal-700 dark:text-teal-400" />
+                      <div className="text-sm font-semibold">رفع فيديو</div>
+                      <p className="text-xs text-slate-500">استخراج مواصفات المنتج</p>
+                    </button>
 
-                  <button
-                    type="button"
-                    onClick={() => audioUploadRef.current?.click()}
-                    className="p-4 bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl text-right space-y-2 transition-colors"
-                  >
-                    <FileAudio className="w-5 h-5 text-teal-700 dark:text-teal-400" />
-                    <div className="text-sm font-semibold">رفع ملف صوتي</div>
-                    <p className="text-xs text-slate-500">تفريغ وتنظيم الطلبات</p>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => audioUploadRef.current?.click()}
+                      className="p-4 bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl text-right space-y-2 transition-colors"
+                    >
+                      <FileAudio className="w-5 h-5 text-teal-700 dark:text-teal-400" />
+                      <div className="text-sm font-semibold">رفع ملف صوتي</div>
+                      <p className="text-xs text-slate-500">تفريغ وتنظيم الطلبات</p>
+                    </button>
 
-                  <button
-                    type="button"
-                    onClick={() => docUploadRef.current?.click()}
-                    className="p-4 bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl text-right space-y-2 transition-colors"
-                  >
-                    <FileText className="w-5 h-5 text-teal-700 dark:text-teal-400" />
-                    <div className="text-sm font-semibold">رفع ملف / كتالوج</div>
-                    <p className="text-xs text-slate-500">استيراد CSV / PDF / TXT</p>
-                  </button>
-                </div>
+                    <button
+                      type="button"
+                      onClick={() => docUploadRef.current?.click()}
+                      className="p-4 bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl text-right space-y-2 transition-colors"
+                    >
+                      <FileText className="w-5 h-5 text-teal-700 dark:text-teal-400" />
+                      <div className="text-sm font-semibold">رفع ملف / كتالوج</div>
+                      <p className="text-xs text-slate-500">استيراد CSV / PDF / TXT</p>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <button
+                      type="button"
+                      onClick={() => imageUploadRef.current?.click()}
+                      className="p-4 bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl text-right space-y-2 transition-colors"
+                    >
+                      <ImageIcon className="w-5 h-5 text-teal-700 dark:text-teal-400" />
+                      <div className="text-sm font-semibold">بحث بصورة عن منتج</div>
+                      <p className="text-xs text-slate-500">
+                        ارفع صورة المنتج لمعرفة توفره أو عدم وجوده في المتجر
+                      </p>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onOpenStorefront}
+                      className="p-4 bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl text-right space-y-2 transition-colors"
+                    >
+                      <Store className="w-5 h-5 text-teal-700 dark:text-teal-400" />
+                      <div className="text-sm font-semibold">تصفح كتالوج المتجر</div>
+                      <p className="text-xs text-slate-500 tabular-nums">
+                        استعرض المنتجات المتوفرة ({products.length})
+                      </p>
+                    </button>
+                  </div>
+                )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {STARTER_PROMPTS.map((p) => (
+                  {(isAdmin ? ADMIN_STARTER_PROMPTS : CUSTOMER_STARTER_PROMPTS).map((p) => (
                     <button
                       key={p}
                       type="button"
@@ -1168,7 +1268,7 @@ export function StoreAssistantView({
                           ))}
                         </div>
 
-                        {activeConvId && (
+                        {isAdmin && activeConvId && (
                           <div className="flex items-center gap-3">
                             <button
                               type="button"
@@ -1239,8 +1339,8 @@ export function StoreAssistantView({
               })
             )}
 
-            {/* CRITICAL: Interactive Prompt Asking User Whether Uploaded Image is for Store Addition or Store Search */}
-            {pendingImage && (
+            {/* CRITICAL: Interactive Prompt Asking Admin Whether Uploaded Image is for Store Addition or Store Search */}
+            {isAdmin && pendingImage && (
               <div className="bg-white dark:bg-[#161B22] border-2 border-teal-600/50 rounded-2xl p-5 space-y-4">
                 <div className="flex items-start justify-between gap-4">
                   <div className="flex items-center gap-4">
@@ -1284,7 +1384,7 @@ export function StoreAssistantView({
 
             {(sending || analyzingMedia) && (
               <div className="rounded-xl p-4 bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 text-sm text-slate-500">
-                {analyzingMedia ? 'جاري تحليل الملف المرفق وتنظيم البيانات...' : 'جاري كتابة الرد...'}
+                {analyzingMedia ? 'جاري فحص الصورة أو الملف وتنظيم البيانات...' : 'جاري كتابة الرد...'}
               </div>
             )}
 
@@ -1301,32 +1401,36 @@ export function StoreAssistantView({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 rounded-lg"
             >
               <ImageIcon className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
-              صورة
+              {isAdmin ? 'صورة' : 'بحث بصورة في المتجر'}
             </button>
-            <button
-              type="button"
-              onClick={() => videoUploadRef.current?.click()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 rounded-lg"
-            >
-              <Video className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
-              فيديو
-            </button>
-            <button
-              type="button"
-              onClick={() => audioUploadRef.current?.click()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 rounded-lg"
-            >
-              <FileAudio className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
-              ملف صوت
-            </button>
-            <button
-              type="button"
-              onClick={() => docUploadRef.current?.click()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 rounded-lg"
-            >
-              <Paperclip className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
-              ملف (CSV / PDF / TXT)
-            </button>
+            {isAdmin && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => videoUploadRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 rounded-lg"
+                >
+                  <Video className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+                  فيديو
+                </button>
+                <button
+                  type="button"
+                  onClick={() => audioUploadRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 rounded-lg"
+                >
+                  <FileAudio className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+                  ملف صوت
+                </button>
+                <button
+                  type="button"
+                  onClick={() => docUploadRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 rounded-lg"
+                >
+                  <Paperclip className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+                  ملف (CSV / PDF / TXT)
+                </button>
+              </>
+            )}
           </div>
 
           <div className="max-w-3xl mx-auto flex items-end gap-2.5 bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 rounded-xl p-2 focus-within:ring-2 focus-within:ring-teal-600/30">
@@ -1362,7 +1466,9 @@ export function StoreAssistantView({
               placeholder={
                 transcribing
                   ? 'جاري تفريغ الصوت...'
-                  : 'اسأل عن إدارة المتجر أو ارفع صورة / فيديو / ملف...'
+                  : isAdmin
+                    ? 'اسأل عن إدارة المتجر أو ارفع صورة / فيديو / ملف...'
+                    : 'اسأل عن منتجات المتجر أو ارفع صورة للبحث عنها...'
               }
               className="flex-1 bg-transparent resize-none py-2 px-1 text-sm sm:text-base focus:outline-none max-h-40"
             />

@@ -1,5 +1,6 @@
 import 'dotenv/config';
-import express, { Request, Response } from 'express';
+import crypto from 'crypto';
+import express, { NextFunction, Request, Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
@@ -44,6 +45,76 @@ interface CatalogSummaryItem {
 }
 
 const ALLOWED_VOICES = new Set(['Kore', 'Puck', 'Zephyr', 'Fenrir', 'Charon']);
+
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const ADMIN_TOKEN_TTL_MS = 8 * 60 * 60 * 1000;
+let claimedAdminCredential: { salt: string; hashHex: string } | null = null;
+
+function scryptHash(password: string, salt: string): Buffer {
+  return crypto.scryptSync(password, salt, 64);
+}
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf-8');
+  const bufB = Buffer.from(b, 'utf-8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function isAdminSetupRequired(): boolean {
+  const envPass = (process.env.ADMIN_PASSWORD || '').trim();
+  return !envPass && !claimedAdminCredential;
+}
+
+function verifyAdminPassword(candidate: string): boolean {
+  const envPass = (process.env.ADMIN_PASSWORD || '').trim();
+  if (envPass) {
+    return timingSafeEqualStr(candidate, envPass);
+  }
+  if (!claimedAdminCredential) return false;
+  const candidateHash = scryptHash(candidate, claimedAdminCredential.salt);
+  const storedHash = Buffer.from(claimedAdminCredential.hashHex, 'hex');
+  if (candidateHash.length !== storedHash.length) return false;
+  return crypto.timingSafeEqual(candidateHash, storedHash);
+}
+
+function issueAdminToken(): string {
+  const payload = Buffer.from(
+    JSON.stringify({ role: 'admin', exp: Date.now() + ADMIN_TOKEN_TTL_MS }),
+    'utf-8',
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyAdminToken(token: string): boolean {
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [payload, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(payload)
+    .digest('base64url');
+  if (!timingSafeEqualStr(sig, expectedSig)) return false;
+  try {
+    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8')) as {
+      role?: string;
+      exp?: number;
+    };
+    return decoded.role === 'admin' && typeof decoded.exp === 'number' && decoded.exp > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function requireAdmin(req: Request, res: Response, next: NextFunction) {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!token || !verifyAdminToken(token)) {
+    return res.status(401).json({ error: 'هذه الصلاحية متاحة للأدمن فقط. يرجى تسجيل دخول الأدمن.' });
+  }
+  next();
+}
 
 function getDimensions(aspectRatio: string): { width: number; height: number } {
   switch (aspectRatio) {
@@ -202,6 +273,49 @@ async function startServer() {
     });
   });
 
+  // Admin Auth Routes (server-side verification only)
+  app.get('/api/admin/status', (req: Request, res: Response) => {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    res.json({
+      setupRequired: isAdminSetupRequired(),
+      authenticated: Boolean(token && verifyAdminToken(token)),
+    });
+  });
+
+  app.post('/api/admin/claim', (req: Request, res: Response) => {
+    if (!isAdminSetupRequired()) {
+      return res.status(409).json({
+        error: 'تم تعيين كلمة مرور الأدمن مسبقاً. يرجى تسجيل الدخول.',
+      });
+    }
+    const { password } = req.body as { password?: string };
+    if (typeof password !== 'string' || password.trim().length < 6 || password.length > 128) {
+      return res.status(400).json({ error: 'يجب أن تكون كلمة مرور الأدمن 6 أحرف على الأقل.' });
+    }
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hashHex = scryptHash(password, salt).toString('hex');
+    claimedAdminCredential = { salt, hashHex };
+    return res.json({ token: issueAdminToken() });
+  });
+
+  app.post('/api/admin/login', (req: Request, res: Response) => {
+    if (isAdminSetupRequired()) {
+      return res.status(400).json({
+        error: 'يرجى تعيين كلمة مرور الأدمن أولاً.',
+        setupRequired: true,
+      });
+    }
+    const { password } = req.body as { password?: string };
+    if (typeof password !== 'string' || !password) {
+      return res.status(400).json({ error: 'يرجى إدخال كلمة مرور الأدمن.' });
+    }
+    if (!verifyAdminPassword(password)) {
+      return res.status(401).json({ error: 'كلمة مرور الأدمن غير صحيحة.' });
+    }
+    return res.json({ token: issueAdminToken() });
+  });
+
   // General Store Assistant Chat (grounded in current catalog)
   app.post('/api/chat', async (req: Request, res: Response) => {
     try {
@@ -310,8 +424,8 @@ async function startServer() {
     }
   });
 
-  // Multimodal Media Analyzer: Images, Videos, Audio files, PDFs, CSV/TXT/JSON catalogs
-  app.post('/api/store/analyze-media', async (req: Request, res: Response) => {
+  // Multimodal Media Analyzer (Admin Only): Images, Videos, Audio files, PDFs, CSV/TXT/JSON catalogs
+  app.post('/api/store/analyze-media', requireAdmin, async (req: Request, res: Response) => {
     try {
       const {
         mediaBase64,
@@ -410,7 +524,7 @@ ${prompt ? `\nملاحظة التاجر: ${prompt}\n` : ''}
     }
   });
 
-  // Visual Search inside Store Catalog
+  // Visual Search inside Store Catalog (Available for Customers & Admin)
   app.post('/api/store/visual-search', async (req: Request, res: Response) => {
     try {
       const { imageBase64, mimeType, catalog = [] } = req.body as {
@@ -429,6 +543,15 @@ ${prompt ? `\nملاحظة التاجر: ${prompt}\n` : ''}
         return res.status(400).json({ error: 'يرجى رفع صورة للبحث عنها في المتجر.' });
       }
 
+      if (!Array.isArray(catalog) || catalog.length === 0) {
+        return res.json({
+          found: false,
+          detectedItem: 'منتج غير متوفر',
+          analysis: 'هذه الصورة غير موجودة في المتجر حالياً لأن الكتالوج فارغ.',
+          matchedIds: [],
+        });
+      }
+
       const catalogList = catalog
         .slice(0, 60)
         .map(
@@ -443,14 +566,18 @@ ${prompt ? `\nملاحظة التاجر: ${prompt}\n` : ''}
           parts: [
             { inlineData: { mimeType, data: imageBase64 } },
             {
-              text: `انظر إلى هذه الصورة، ثم قارنها بقائمة المنتجات المتوفرة حالياً في المتجر أدناه.
-قائمة منتجات المتجر:
-${catalogList || 'لا توجد منتجات مسجلة حالياً.'}
+              text: `انظر بدقة إلى هذه الصورة وقارنها بقائمة المنتجات المتوفرة فعلياً في المتجر أدناه:
+${catalogList}
 
-أعد JSON يحتوي على:
-- detectedItem: وصف موجز بالعربية للمنتج الظاهر في الصورة.
-- analysis: رسالة واضحة بالعربية تخبر العميل أو التاجر بنتيجة البحث وما إذا كان المنتج متوفراً أو ما هي أقرب البدائل.
-- matchedIds: مصفوفة بمعرفات المنتجات المطابقة أو المشابهة من القائمة (IDs فقط، بحد أقصى 4).`,
+قواعد صارمة للنتيجة:
+1. أضف ID المنتج في matchedIds فقط إذا كان المنتج الموجود في الصورة يطابق أو يشبه بوضوح منتجاً من نفس النوع والفئة في القائمة.
+2. إذا كانت الصورة لمنتج غير موجود في القائمة (مثل سيارة أو حذاء أو طعام بينما المتجر يبيع ساعات وسماعات وحقائب فقط)، فاجعل matchedIds فارغة [] وfound: false واكتب في analysis بوضوح: "هذا المنتج غير موجود في المتجر حالياً." ولا تخترع أي تطابق غير حقيقي.
+
+أعد JSON فقط يحتوي على:
+- found: true إذا وجد تطابق حقيقي، و false إذا لم يوجد.
+- detectedItem: اسم موجز بالعربية لما يظهر في الصورة.
+- analysis: نتيجة البحث بالعربية بوضوح.
+- matchedIds: مصفوفة بمعرفات المنتجات المطابقة (IDs فقط، بحد أقصى 4، أو [] عند عدم التطابق).`,
             },
           ],
         },
@@ -459,6 +586,7 @@ ${catalogList || 'لا توجد منتجات مسجلة حالياً.'}
           responseSchema: {
             type: Type.OBJECT,
             properties: {
+              found: { type: Type.BOOLEAN },
               detectedItem: { type: Type.STRING },
               analysis: { type: Type.STRING },
               matchedIds: {
@@ -471,15 +599,25 @@ ${catalogList || 'لا توجد منتجات مسجلة حالياً.'}
       });
 
       const parsed = JSON.parse((response.text || '{}').trim()) as {
+        found?: boolean;
         detectedItem?: string;
         analysis?: string;
         matchedIds?: string[];
       };
 
+      const validIdSet = new Set(catalog.map((p) => p.id));
+      const matchedIds = Array.isArray(parsed.matchedIds)
+        ? parsed.matchedIds.filter((id) => validIdSet.has(id))
+        : [];
+      const found = Boolean(parsed.found) && matchedIds.length > 0;
+
       return res.json({
+        found,
         detectedItem: parsed.detectedItem || '',
-        analysis: parsed.analysis || 'اكتمل البحث البصري.',
-        matchedIds: Array.isArray(parsed.matchedIds) ? parsed.matchedIds : [],
+        analysis: found
+          ? parsed.analysis || 'تم العثور على منتجات مطابقة في المتجر.'
+          : parsed.analysis || 'هذا المنتج غير موجود في المتجر حالياً.',
+        matchedIds,
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'تعذر إجراء البحث بالصورة.';
@@ -487,8 +625,8 @@ ${catalogList || 'لا توجد منتجات مسجلة حالياً.'}
     }
   });
 
-  // Customer Support Auto-Reply Generator for WhatsApp, Facebook & Storefront
-  app.post('/api/store/customer-reply', async (req: Request, res: Response) => {
+  // Customer Support Auto-Reply Generator (Admin Only)
+  app.post('/api/store/customer-reply', requireAdmin, async (req: Request, res: Response) => {
     try {
       const {
         customerMessage,
@@ -706,8 +844,8 @@ ${catalogText}
     }
   });
 
-  // Free Image Generation route
-  app.post('/api/image', async (req: Request, res: Response) => {
+  // Free Image Generation route (Admin Only)
+  app.post('/api/image', requireAdmin, async (req: Request, res: Response) => {
     try {
       const {
         prompt,

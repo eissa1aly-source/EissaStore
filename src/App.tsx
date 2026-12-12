@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { ChevronLeft, ChevronRight, Edit3, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Edit3, Lock, X } from 'lucide-react';
 import {
   auth,
   testConnection,
@@ -50,6 +50,15 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
   const [firestoreConnected, setFirestoreConnected] = useState(false);
+
+  // Admin session token kept strictly in React state memory (never localStorage/sessionStorage)
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const isAdmin = Boolean(adminToken);
+  const [adminModalOpen, setAdminModalOpen] = useState(false);
+  const [adminSetupRequired, setAdminSetupRequired] = useState(false);
+  const [adminPasswordInput, setAdminPasswordInput] = useState('');
+  const [adminAuthError, setAdminAuthError] = useState<string | null>(null);
+  const [adminAuthLoading, setAdminAuthLoading] = useState(false);
 
   const [provider, setProvider] = useState<AiProvider>('gemini');
   const [voiceName, setVoiceName] = useState<VoiceName>('Kore');
@@ -193,10 +202,64 @@ export default function App() {
     }
   };
 
+  const openAdminAuthModal = async () => {
+    setAdminPasswordInput('');
+    setAdminAuthError(null);
+    setAdminModalOpen(true);
+    try {
+      const res = await fetch('/api/admin/status', {
+        headers: adminToken ? { Authorization: `Bearer ${adminToken}` } : {},
+      });
+      const data = (await res.json()) as { setupRequired?: boolean };
+      setAdminSetupRequired(Boolean(data.setupRequired));
+    } catch {
+      setAdminSetupRequired(false);
+    }
+  };
+
+  const handleAdminSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminPasswordInput.trim() || adminAuthLoading) return;
+    setAdminAuthLoading(true);
+    setAdminAuthError(null);
+    try {
+      const endpoint = adminSetupRequired ? '/api/admin/claim' : '/api/admin/login';
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: adminPasswordInput }),
+      });
+      const data = (await res.json()) as {
+        token?: string;
+        error?: string;
+        setupRequired?: boolean;
+      };
+      if (!res.ok || !data.token) {
+        if (data.setupRequired) setAdminSetupRequired(true);
+        throw new Error(data.error || 'تعذر التحقق من كلمة مرور الأدمن.');
+      }
+      setAdminToken(data.token);
+      setAdminPasswordInput('');
+      setAdminModalOpen(false);
+    } catch (err) {
+      setAdminAuthError(err instanceof Error ? err.message : 'فشل تسجيل دخول الأدمن.');
+    } finally {
+      setAdminAuthLoading(false);
+    }
+  };
+
+  const handleAdminLogout = () => {
+    setAdminToken(null);
+    if (activeTab === 'channels' || activeTab === 'images') {
+      setActiveTab('store');
+    }
+  };
+
   const handleSaveProduct = async (
     draft: Omit<ProductItem, 'createdAtMs' | 'updatedAtMs'>,
     isNew: boolean,
   ) => {
+    if (!isAdmin) return;
     const ownerId = user?.uid || 'guest';
     const fullItem: ProductItem = {
       ...draft,
@@ -240,6 +303,7 @@ export default function App() {
   };
 
   const handleDeleteProduct = async (productId: string) => {
+    if (!isAdmin) return;
     const target = products.find((p) => p.id === productId);
     setProducts((prev) => prev.filter((p) => p.id !== productId));
     setCart((prev) => prev.filter((c) => c.product.id !== productId));
@@ -262,6 +326,7 @@ export default function App() {
       imageDataUrl?: string | null;
     }>,
   ) => {
+    if (!isAdmin) return;
     for (const entry of drafts) {
       const id = generateSafeId('prod');
       await handleSaveProduct(
@@ -324,6 +389,7 @@ export default function App() {
   };
 
   const handleUpdateOrderStatus = async (orderId: string, status: OrderStatus) => {
+    if (!isAdmin) return;
     setOrders((prev) =>
       prev.map((o) => (o.id === orderId ? { ...o, status, updatedAtMs: Date.now() } : o)),
     );
@@ -333,6 +399,7 @@ export default function App() {
   };
 
   const handleSaveStoreProfile = async (next: StoreProfileItem) => {
+    if (!isAdmin) return;
     setStoreProfile(next);
     if (user) {
       await saveCloudStoreProfile({ ...next, uid: user.uid });
@@ -342,6 +409,7 @@ export default function App() {
   const handleSaveInquiry = async (
     item: Omit<CustomerInquiryItem, 'createdAtMs' | 'updatedAtMs'>,
   ) => {
+    if (!isAdmin) return;
     const full: CustomerInquiryItem = {
       ...item,
       ownerId: user?.uid || 'guest',
@@ -355,6 +423,7 @@ export default function App() {
   };
 
   const handleDeleteInquiry = async (id: string) => {
+    if (!isAdmin) return;
     setInquiries((prev) => prev.filter((i) => i.id !== id));
     if (user) {
       await deleteCloudInquiry(id);
@@ -406,18 +475,20 @@ export default function App() {
               >
                 <ChevronLeft className="w-3.5 h-3.5" />
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setNewsDraftText(activeNewsItems.join('\n'));
-                  setNewsEditorOpen(true);
-                }}
-                className="p-1 text-teal-200 hover:text-white transition-colors"
-                aria-label="تعديل شريط الأخبار"
-                title="تعديل أخبار الشريط"
-              >
-                <Edit3 className="w-3.5 h-3.5" />
-              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNewsDraftText(activeNewsItems.join('\n'));
+                    setNewsEditorOpen(true);
+                  }}
+                  className="p-1 text-teal-200 hover:text-white transition-colors"
+                  aria-label="تعديل شريط الأخبار"
+                  title="تعديل أخبار الشريط"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setNewsVisible(false)}
@@ -444,7 +515,7 @@ export default function App() {
             {storeProfile.storeName}
           </a>
 
-          {/* Zone 2: 5 concise single-line nav links */}
+          {/* Zone 2: Concise single-line nav links based on role */}
           <nav className="flex items-center gap-5 text-sm font-medium overflow-x-auto">
             <button
               type="button"
@@ -466,30 +537,34 @@ export default function App() {
                   : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
-              المساعد الذكي
+              {isAdmin ? 'إدارة المتجر بالذكاء' : 'مساعد التسوق'}
             </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('channels')}
-              className={`py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-                activeTab === 'channels'
-                  ? 'border-teal-700 text-slate-900 dark:text-slate-50'
-                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-              }`}
-            >
-              العملاء والقنوات
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('images')}
-              className={`py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-                activeTab === 'images'
-                  ? 'border-teal-700 text-slate-900 dark:text-slate-50'
-                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-              }`}
-            >
-              استوديو الصور
-            </button>
+            {isAdmin && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('channels')}
+                  className={`py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                    activeTab === 'channels'
+                      ? 'border-teal-700 text-slate-900 dark:text-slate-50'
+                      : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  }`}
+                >
+                  العملاء والقنوات
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('images')}
+                  className={`py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                    activeTab === 'images'
+                      ? 'border-teal-700 text-slate-900 dark:text-slate-50'
+                      : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  }`}
+                >
+                  استوديو الصور
+                </button>
+              </>
+            )}
             <button
               type="button"
               onClick={() => setActiveTab('guide')}
@@ -503,15 +578,15 @@ export default function App() {
             </button>
           </nav>
 
-          {/* Zone 3: 1 Primary Action */}
+          {/* Zone 3: 1 Primary Action (Admin Login / Logout) */}
           <div className="shrink-0">
             <button
               type="button"
-              onClick={handleAuthAction}
-              disabled={!authReady || authBusy}
-              className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              onClick={isAdmin ? handleAdminLogout : openAdminAuthModal}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
-              {user ? 'تسجيل الخروج' : 'دخول جوجل'}
+              <Lock className="w-3.5 h-3.5" />
+              {isAdmin ? 'خروج الأدمن' : 'دخول الأدمن'}
             </button>
           </div>
         </header>
@@ -519,6 +594,7 @@ export default function App() {
         <main className="flex-1 flex flex-col">
           {activeTab === 'store' && (
             <StorefrontView
+              isAdmin={isAdmin}
               storeProfile={storeProfile}
               products={products}
               cart={cart}
@@ -534,6 +610,8 @@ export default function App() {
 
           {activeTab === 'assistant' && (
             <StoreAssistantView
+              isAdmin={isAdmin}
+              adminToken={adminToken}
               user={user}
               authReady={authReady}
               firestoreConnected={firestoreConnected}
@@ -551,8 +629,13 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'channels' && (
+          {isAdmin && activeTab === 'channels' && (
             <ChannelsAndOrdersView
+              adminToken={adminToken}
+              googleUserEmail={user?.email || null}
+              authReady={authReady}
+              authBusy={authBusy}
+              onGoogleAuthAction={handleAuthAction}
               storeProfile={storeProfile}
               onSaveStoreProfile={handleSaveStoreProfile}
               products={products}
@@ -567,7 +650,9 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'images' && <ImageStudio user={user} authReady={authReady} />}
+          {isAdmin && activeTab === 'images' && (
+            <ImageStudio adminToken={adminToken} user={user} authReady={authReady} />
+          )}
 
           {activeTab === 'guide' && (
             <FreeStackGuide
@@ -578,8 +663,65 @@ export default function App() {
           )}
         </main>
 
-        {/* Store News Ticker Editor Modal */}
-        {newsEditorOpen && (
+        {/* Admin Password Login / Setup Modal */}
+        {adminModalOpen && (
+          <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+            <form
+              onSubmit={handleAdminSubmit}
+              className="bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 rounded-2xl max-w-md w-full p-6 space-y-4"
+            >
+              <div className="flex items-center justify-between">
+                <h2 className="text-base font-bold">
+                  {adminSetupRequired ? 'تعيين كلمة مرور الأدمن لأول مرة' : 'تسجيل دخول الأدمن'}
+                </h2>
+                <button type="button" onClick={() => setAdminModalOpen(false)}>
+                  <X className="w-5 h-5 text-slate-400" />
+                </button>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                {adminSetupRequired
+                  ? 'لم يتم ضبط كلمة مرور للأدمن بعد على الخادم. أدخل كلمة المرور التي تريد اعتمادها لإدارة المتجر ورفع المنتجات وتعديلها.'
+                  : 'أدخل كلمة مرور الأدمن للوصول إلى رفع الصور والملفات وإضافة المنتجات وتعديلها وحذفها.'}
+              </p>
+              <input
+                type="password"
+                required
+                autoFocus
+                dir="ltr"
+                value={adminPasswordInput}
+                onChange={(e) => setAdminPasswordInput(e.target.value)}
+                placeholder="كلمة مرور الأدمن"
+                className="w-full px-3 py-2.5 text-sm bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 rounded-xl"
+              />
+              {adminAuthError && (
+                <div className="text-xs text-rose-600 dark:text-rose-400">{adminAuthError}</div>
+              )}
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAdminModalOpen(false)}
+                  className="px-4 py-2 text-xs font-medium bg-stone-100 dark:bg-slate-800 rounded-lg"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="submit"
+                  disabled={adminAuthLoading}
+                  className="px-5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg"
+                >
+                  {adminAuthLoading
+                    ? 'جاري التحقق...'
+                    : adminSetupRequired
+                      ? 'اعتماد كلمة المرور والدخول'
+                      : 'دخول الأدمن'}
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+
+        {/* Store News Ticker Editor Modal (Admin Only) */}
+        {isAdmin && newsEditorOpen && (
           <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
             <form
               onSubmit={(e) => {

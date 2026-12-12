@@ -27,6 +27,7 @@ interface StudioImageItem extends ImageRecordItem {
 }
 
 interface ImageStudioProps {
+  adminToken: string | null;
   user: User | null;
   authReady: boolean;
 }
@@ -47,7 +48,7 @@ const STYLES = [
 
 const RATIOS: Array<'1:1' | '16:9' | '9:16' | '4:3'> = ['1:1', '16:9', '9:16', '4:3'];
 
-export function ImageStudio({ user, authReady }: ImageStudioProps) {
+export function ImageStudio({ adminToken, user, authReady }: ImageStudioProps) {
   const [prompt, setPrompt] = useState('');
   const [style, setStyle] = useState(STYLES[0].id);
   const [aspectRatio, setAspectRatio] = useState<'1:1' | '16:9' | '9:16' | '4:3'>('1:1');
@@ -92,7 +93,10 @@ export function ImageStudio({ user, authReady }: ImageStudioProps) {
     try {
       const res = await fetch('/api/image', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken || ''}`,
+        },
         body: JSON.stringify({
           prompt: trimmed,
           aspectRatio,

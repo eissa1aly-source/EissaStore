@@ -25,6 +25,11 @@ import {
 } from '../lib/firebase';
 
 interface ChannelsAndOrdersViewProps {
+  adminToken: string | null;
+  googleUserEmail: string | null;
+  authReady: boolean;
+  authBusy: boolean;
+  onGoogleAuthAction: () => void;
   storeProfile: StoreProfileItem;
   onSaveStoreProfile: (next: StoreProfileItem) => Promise<void>;
   products: ProductItem[];
@@ -67,6 +72,11 @@ const ORDER_STATUS_LABELS: Record<OrderStatus, string> = {
 };
 
 export function ChannelsAndOrdersView({
+  adminToken,
+  googleUserEmail,
+  authReady,
+  authBusy,
+  onGoogleAuthAction,
   storeProfile,
   onSaveStoreProfile,
   products,
@@ -110,7 +120,10 @@ export function ChannelsAndOrdersView({
     try {
       const res = await fetch('/api/store/customer-reply', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken || ''}`,
+        },
         body: JSON.stringify({
           customerMessage: customerMessage.trim(),
           channel,
@@ -229,6 +242,16 @@ export function ChannelsAndOrdersView({
           </p>
         </div>
 
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={onGoogleAuthAction}
+            disabled={!authReady || authBusy}
+            className="px-3 py-1.5 text-xs font-medium bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-lg transition-colors whitespace-nowrap"
+          >
+            {googleUserEmail ? `مزامنة السحابة (${googleUserEmail})` : 'ربط حساب جوجل لحفظ السحابة'}
+          </button>
+
         <div className="flex items-center gap-1 p-1 bg-stone-200/70 dark:bg-slate-800 rounded-xl">
           <button
             type="button"
@@ -263,6 +286,7 @@ export function ChannelsAndOrdersView({
           >
             الطلبات ({orders.length})
           </button>
+        </div>
         </div>
       </div>
 

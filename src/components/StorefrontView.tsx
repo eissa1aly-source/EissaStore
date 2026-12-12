@@ -27,6 +27,7 @@ export interface CartEntry {
 }
 
 interface StorefrontViewProps {
+  isAdmin: boolean;
   storeProfile: StoreProfileItem;
   products: ProductItem[];
   cart: CartEntry[];
@@ -54,6 +55,7 @@ function formatPrice(price: number, currency: string): string {
 }
 
 export function StorefrontView({
+  isAdmin,
   storeProfile,
   products,
   cart,
@@ -73,6 +75,7 @@ export function StorefrontView({
   // Visual Search state
   const [visualSearching, setVisualSearching] = useState(false);
   const [visualResult, setVisualResult] = useState<{
+    found: boolean;
     detectedItem: string;
     analysis: string;
     matchedIds: string[];
@@ -113,7 +116,8 @@ export function StorefrontView({
 
   const filteredProducts = useMemo(() => {
     return products.filter((p) => {
-      if (visualResult && visualResult.matchedIds.length > 0) {
+      if (visualResult !== null) {
+        if (!visualResult.found || visualResult.matchedIds.length === 0) return false;
         if (!visualResult.matchedIds.includes(p.id)) return false;
       }
       if (selectedCategory !== 'الكل' && p.category !== selectedCategory) return false;
@@ -192,6 +196,7 @@ export function StorefrontView({
         }),
       });
       const data = (await res.json()) as {
+        found?: boolean;
         detectedItem?: string;
         analysis?: string;
         matchedIds?: string[];
@@ -199,10 +204,15 @@ export function StorefrontView({
       };
       if (!res.ok) throw new Error(data.error || 'تعذر البحث بالصورة.');
 
+      const matchedIds = Array.isArray(data.matchedIds) ? data.matchedIds : [];
+      const found = Boolean(data.found) && matchedIds.length > 0;
       setVisualResult({
+        found,
         detectedItem: data.detectedItem || '',
-        analysis: data.analysis || '',
-        matchedIds: Array.isArray(data.matchedIds) ? data.matchedIds : [],
+        analysis:
+          data.analysis ||
+          (found ? 'تم العثور على منتجات مطابقة في المتجر.' : 'هذا المنتج غير موجود في المتجر حالياً.'),
+        matchedIds,
       });
       setSelectedCategory('الكل');
     } catch (err) {
@@ -213,6 +223,7 @@ export function StorefrontView({
   };
 
   const openAddModal = () => {
+    if (!isAdmin) return;
     setEditingProduct(null);
     setFormName('');
     setFormCategory('إلكترونيات');
@@ -225,6 +236,7 @@ export function StorefrontView({
   };
 
   const openEditModal = (p: ProductItem) => {
+    if (!isAdmin) return;
     setEditingProduct(p);
     setFormName(p.name);
     setFormCategory(p.category);
@@ -250,7 +262,7 @@ export function StorefrontView({
 
   const handleSubmitProduct = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formName.trim() || savingProduct) return;
+    if (!isAdmin || !formName.trim() || savingProduct) return;
     setSavingProduct(true);
     try {
       const id = editingProduct?.id || generateSafeId('prod');
@@ -357,7 +369,7 @@ export function StorefrontView({
                 onClick={onOpenAssistant}
                 className="text-sm font-medium text-teal-700 dark:text-teal-400 hover:underline px-2 py-2 whitespace-nowrap"
               >
-                رفع ملفات للمساعد الذكي
+                {isAdmin ? 'رفع ملفات للمساعد الذكي' : 'اسأل مساعد التسوق'}
               </button>
             </div>
           </div>
@@ -423,14 +435,16 @@ export function StorefrontView({
                 بحث بصورة
               </button>
 
-              <button
-                type="button"
-                onClick={openAddModal}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl transition-colors whitespace-nowrap"
-              >
-                <Plus className="w-4 h-4" />
-                منتج جديد
-              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={openAddModal}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl transition-colors whitespace-nowrap"
+                >
+                  <Plus className="w-4 h-4" />
+                  منتج جديد
+                </button>
+              )}
 
               <button
                 type="button"
@@ -460,10 +474,26 @@ export function StorefrontView({
           )}
 
           {visualResult && (
-            <div className="p-4 bg-white dark:bg-[#161B22] border border-teal-600/40 rounded-xl flex flex-wrap items-center justify-between gap-4">
+            <div
+              className={`p-4 bg-white dark:bg-[#161B22] border rounded-xl flex flex-wrap items-center justify-between gap-4 ${
+                visualResult.found
+                  ? 'border-teal-600/40'
+                  : 'border-amber-500/50 bg-amber-50/50 dark:bg-amber-950/20'
+              }`}
+            >
               <div className="space-y-1">
-                <div className="text-xs font-semibold text-teal-700 dark:text-teal-400">
-                  نتيجة البحث البصري: {visualResult.detectedItem}
+                <div
+                  className={`text-xs font-semibold ${
+                    visualResult.found
+                      ? 'text-teal-700 dark:text-teal-400'
+                      : 'text-amber-700 dark:text-amber-400'
+                  }`}
+                >
+                  {visualResult.found
+                    ? `نتيجة البحث البصري: ${visualResult.detectedItem}`
+                    : `المنتج غير موجود في المتجر${
+                        visualResult.detectedItem ? ` (${visualResult.detectedItem})` : ''
+                      }`}
                 </div>
                 <p className="text-sm text-slate-700 dark:text-slate-300">{visualResult.analysis}</p>
               </div>
@@ -481,10 +511,34 @@ export function StorefrontView({
           {filteredProducts.length === 0 ? (
             <div className="bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 rounded-2xl p-12 text-center space-y-3">
               <Package className="w-8 h-8 text-slate-400 mx-auto" />
-              <h2 className="text-base font-bold">لا توجد منتجات مطابقة للبحث</h2>
-              <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-                يمكنك مسح فلاتر البحث أو إضافة منتج جديد يدوياً أو عبر رفع صورة/ملف للمساعد الذكي.
-              </p>
+              {visualResult && !visualResult.found ? (
+                <>
+                  <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                    هذا المنتج غير موجود في المتجر حالياً
+                  </h2>
+                  <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                    {visualResult.detectedItem
+                      ? `الصورة المرفوعة (${visualResult.detectedItem}) لا تطابق أي منتج متوفر حالياً في المتجر.`
+                      : 'لم نجد منتجاً مشابهاً لهذه الصورة في المتجر.'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setVisualResult(null)}
+                    className="inline-flex items-center px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors"
+                  >
+                    العودة لجميع المنتجات
+                  </button>
+                </>
+              ) : (
+                <>
+                  <h2 className="text-base font-bold">لا توجد منتجات مطابقة للبحث</h2>
+                  <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                    {isAdmin
+                      ? 'يمكنك مسح فلاتر البحث أو إضافة منتج جديد يدوياً أو عبر رفع صورة/ملف للمساعد الذكي.'
+                      : 'يمكنك مسح فلاتر البحث أو تجربة البحث بصورة لمنتج آخر.'}
+                  </p>
+                </>
+              )}
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
@@ -679,35 +733,37 @@ export function StorefrontView({
                   </a>
                 </div>
 
-                <div className="flex items-center justify-between pt-2 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => openEditModal(activeProduct)}
-                    className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
-                  >
-                    <Edit3 className="w-3.5 h-3.5" />
-                    تعديل المنتج
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await onDeleteProduct(activeProduct.id);
-                      setActiveProduct(null);
-                    }}
-                    className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400 hover:underline"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    حذف من المتجر
-                  </button>
-                </div>
+                {isAdmin && (
+                  <div className="flex items-center justify-between pt-2 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => openEditModal(activeProduct)}
+                      className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                    >
+                      <Edit3 className="w-3.5 h-3.5" />
+                      تعديل المنتج
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await onDeleteProduct(activeProduct.id);
+                        setActiveProduct(null);
+                      }}
+                      className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400 hover:underline"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      حذف من المتجر
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           </div>
         </div>
       )}
 
-      {/* Add / Edit Product Modal */}
-      {editorOpen && (
+      {/* Add / Edit Product Modal (Admin Only) */}
+      {isAdmin && editorOpen && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
           <form
             onSubmit={handleSubmitProduct}
