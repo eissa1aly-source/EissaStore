@@ -57,3 +57,29 @@ export async function deleteLocalImageBlob(id: string): Promise<void> {
     // Ignore storage failures
   }
 }
+
+export async function listAllLocalImages(): Promise<Array<{ id: string; dataUrl: string }>> {
+  try {
+    const db = await openMediaDb();
+    return await new Promise<Array<{ id: string; dataUrl: string }>>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const store = tx.objectStore(STORE_NAME);
+      const out: Array<{ id: string; dataUrl: string }> = [];
+      const cursorReq = store.openCursor();
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (cursor) {
+          if (typeof cursor.value === 'string') {
+            out.push({ id: String(cursor.key), dataUrl: cursor.value });
+          }
+          cursor.continue();
+        } else {
+          resolve(out);
+        }
+      };
+      cursorReq.onerror = () => reject(cursorReq.error);
+    });
+  } catch {
+    return [];
+  }
+}

@@ -163,6 +163,40 @@ export function FreeStackGuide({
           </li>
         </ol>
       </section>
+
+      {/* Cloudflare Workers + Static Assets Deployment Guide */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+        <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+          خطوات النشر المجاني على Cloudflare (Workers + Static Assets)
+        </h2>
+        <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+          المشروع مجهز الآن بملفي <code className="font-mono">wrangler.jsonc</code> و
+          <code className="font-mono">worker/index.ts</code> لتشغيل واجهة المتجر وجميع مسارات الذكاء
+          الاصطناعي والأدمن مباشرة على الخطة المجانية في Cloudflare.
+        </p>
+        <ol className="space-y-3 text-sm text-slate-600 dark:text-slate-300 list-decimal list-inside leading-relaxed">
+          <li>
+            ارفع الكود إلى مستودع GitHub أو نفّذ محلياً{' '}
+            <code className="font-mono text-teal-600 dark:text-teal-400">npm run build && npx wrangler deploy</code>{' '}
+            (في لوحة Cloudflare Workers &amp; Pages اربط المستودع بأمر البناء{' '}
+            <code className="font-mono">npm run build</code> وأمر النشر{' '}
+            <code className="font-mono">npx wrangler deploy</code>).
+          </li>
+          <li>
+            من إعدادات العامل في Cloudflare اذهب إلى{' '}
+            <strong>Settings &gt; Variables and Secrets</strong> وأضف الأسرار:{' '}
+            <code className="font-mono">GEMINI_API_KEY</code> و
+            <code className="font-mono">GROQ_API_KEY</code> و
+            <code className="font-mono">ADMIN_PASSWORD</code> و
+            <code className="font-mono">SESSION_SECRET</code>.
+          </li>
+          <li>
+            لمزامنة جوجل عبر Firebase بعد النشر، أضف رابط موقعك على Cloudflare (مثل{' '}
+            <code className="font-mono">eissa-aly-store.your-subdomain.workers.dev</code>) داخل{' '}
+            <strong>Firebase Console &gt; Authentication &gt; Settings &gt; Authorized domains</strong>.
+          </li>
+        </ol>
+      </section>
     </div>
   );
 }

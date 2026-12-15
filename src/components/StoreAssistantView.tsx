@@ -39,6 +39,11 @@ import {
   deleteCloudConversation,
   updateUserPreferences,
 } from '../lib/firebase';
+import {
+  compressImageFile,
+  extractVideoKeyframes,
+  safeParseJsonResponse,
+} from '../lib/mediaProcessing';
 
 interface ExtractedProductDraft {
   name: string;
@@ -58,6 +63,7 @@ interface PendingImageDecision {
 
 interface RichAssistantMessage extends ChatMessageItem {
   extractedProducts?: ExtractedProductDraft[];
+  extractedImages?: Array<string | null>;
   attachedImageDataUrl?: string;
   matchedProducts?: ProductItem[];
   published?: boolean;
@@ -69,9 +75,13 @@ interface StoreAssistantViewProps {
   user: User | null;
   authReady: boolean;
   firestoreConnected: boolean;
-  providerStatus: { geminiConfigured: boolean; groqConfigured: boolean };
-  provider: AiProvider;
-  onChangeProvider: (provider: AiProvider) => void;
+  providerStatus: {
+    geminiConfigured: boolean;
+    groqConfigured: boolean;
+    openaiCompatibleConfigured?: boolean;
+  };
+  provider: AiProvider | 'openai_compatible';
+  onChangeProvider: (provider: AiProvider | 'openai_compatible') => void;
   voiceName: VoiceName;
   onChangeVoice: (voice: VoiceName) => void;
   isDark: boolean;
@@ -85,6 +95,7 @@ interface StoreAssistantViewProps {
     }>,
   ) => Promise<void>;
   onOpenStorefront: () => void;
+  onOpenMediaMatcher?: () => void;
 }
 
 const ADMIN_STARTER_PROMPTS = [
@@ -141,6 +152,7 @@ export function StoreAssistantView({
   products,
   onPublishProducts,
   onOpenStorefront,
+  onOpenMediaMatcher,
 }: StoreAssistantViewProps) {
   const [conversations, setConversations] = useState<ConversationItem[]>([]);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
@@ -243,7 +255,13 @@ export function StoreAssistantView({
     }
 
     const currentMsgs = messagesByConv[convId] || [];
-    const modelName = provider === 'groq' ? groqModel : 'gemini-4-hydrogen';
+    const persistedProvider: AiProvider = provider === 'groq' ? 'groq' : 'gemini';
+    const modelName =
+      provider === 'groq'
+        ? groqModel
+        : provider === 'openai_compatible'
+          ? 'openai-compatible'
+          : 'gemini-4-hydrogen';
     const title = previewTitle.slice(0, 48) + (previewTitle.length > 48 ? '…' : '');
 
     if (isNew) {
@@ -251,7 +269,7 @@ export function StoreAssistantView({
         id: convId,
         ownerId: user?.uid || 'guest',
         title,
-        provider,
+        provider: persistedProvider,
         model: modelName,
         messageCount: 0,
         lastMessagePreview: previewTitle.slice(0, SCHEMA_LIMITS.PREVIEW_MAX),
@@ -265,7 +283,7 @@ export function StoreAssistantView({
           id: convId,
           ownerId: user.uid,
           title,
-          provider,
+          provider: persistedProvider,
           model: modelName,
           lastMessagePreview: previewTitle,
         });
@@ -393,14 +411,12 @@ export function StoreAssistantView({
           })),
         }),
       });
-      const data = (await res.json()) as {
+      const data = await safeParseJsonResponse<{
         found?: boolean;
         detectedItem?: string;
         analysis?: string;
         matchedIds?: string[];
-        error?: string;
-      };
-      if (!res.ok) throw new Error(data.error || 'تعذر البحث في المتجر.');
+      }>(res, 'تعذر البحث في المتجر.');
 
       const matchedIds = Array.isArray(data.matchedIds) ? data.matchedIds : [];
       const matched = products.filter((p) => matchedIds.includes(p.id));
@@ -431,33 +447,127 @@ export function StoreAssistantView({
     }
   };
 
-  // Handle Image Upload: Customers search immediately; Admin chooses Add vs Search
+  // Handle Image Upload: 1 image -> search/add prompt; multiple Admin images -> batch code extraction
   const handleImageFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const files = Array.from(e.target.files || []);
     e.target.value = '';
-    if (!file) return;
+    if (files.length === 0) return;
     setErrorMsg(null);
 
-    const dataUrl = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onloadend = () => resolve(String(reader.result || ''));
-      reader.onerror = () => reject(reader.error);
-      reader.readAsDataURL(file);
-    });
+    if (files.length > 1 && isAdmin) {
+      if (!adminToken) {
+        setErrorMsg('تحليل ورفع مجموعة صور متاح للأدمن بعد تسجيل الدخول.');
+        return;
+      }
+      setAnalyzingMedia(true);
+      try {
+        const compressed = await Promise.all(
+          files.slice(0, 20).map((f) => compressImageFile(f, { maxDimension: 1200, quality: 0.85 })),
+        );
+        const { convId, currentMsgs } = await ensureActiveConv(
+          `رفع وتحليل ${compressed.length} صور`,
+        );
 
-    const target: PendingImageDecision = {
-      fileName: file.name,
-      mimeType: file.type || 'image/jpeg',
-      dataUrl,
-      base64: dataUrl.split(',')[1] || '',
-    };
+        const userMsg: RichAssistantMessage = {
+          id: generateSafeId('msg'),
+          conversationId: convId,
+          ownerId: user?.uid || 'guest',
+          role: 'user',
+          text: `تم رفع ${compressed.length} صور لاستخراج أكواد المنتجات وتجهيزها للنشر في المتجر.`,
+          provider: 'gemini',
+          model: 'gemini-4-hydrogen',
+          createdAtMs: Date.now(),
+          attachedImageDataUrl: compressed[0]?.dataUrl,
+        };
+        await appendMessage(convId, userMsg, currentMsgs.length + 1);
 
-    if (!isAdmin) {
-      await runVisualSearch(target);
+        const res = await fetch('/api/admin/ai/extract-image-codes', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({
+            currency: storeProfile.currency,
+            images: compressed.map((img) => ({
+              id: img.id,
+              fileName: img.fileName,
+              mimeType: img.mimeType,
+              base64: img.base64,
+            })),
+          }),
+        });
+        const data = await safeParseJsonResponse<{
+          summary?: string;
+          images?: Array<{
+            id: string;
+            codes?: string[];
+            productName?: string;
+            category?: string;
+            suggestedPrice?: number;
+            description?: string;
+          }>;
+        }>(res, 'تعذر تحليل مجموعة الصور.');
+
+        const resultById = new Map((data.images || []).map((item) => [item.id, item]));
+        const drafts: ExtractedProductDraft[] = [];
+        const draftImages: Array<string | null> = [];
+
+        for (const img of compressed) {
+          const parsed = resultById.get(img.id);
+          const code = parsed?.codes?.[0] || img.fileName.replace(/\.[^.]+$/, '');
+          drafts.push({
+            name: parsed?.productName || `منتج ${code}`,
+            category: parsed?.category || 'عام',
+            price: Number(parsed?.suggestedPrice) || 0,
+            stock: 10,
+            sku: code,
+            description: parsed?.description || `منتج مستخرج من الصورة ${img.fileName}`,
+          });
+          draftImages.push(img.dataUrl);
+        }
+
+        const assistantMsg: RichAssistantMessage = {
+          id: generateSafeId('msg'),
+          conversationId: convId,
+          ownerId: user?.uid || 'guest',
+          role: 'assistant',
+          text:
+            data.summary ||
+            `تم فحص ${compressed.length} صور واستخراج أكوادها وتفاصيلها لتكون جاهزة للنشر في المتجر:`,
+          provider: 'gemini',
+          model: 'gemini-4-hydrogen',
+          createdAtMs: Date.now(),
+          extractedProducts: drafts,
+          extractedImages: draftImages,
+        };
+        await appendMessage(convId, assistantMsg, currentMsgs.length + 2);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'تعذر معالجة مجموعة الصور.');
+      } finally {
+        setAnalyzingMedia(false);
+      }
       return;
     }
 
-    setPendingImage(target);
+    try {
+      const processed = await compressImageFile(files[0], { maxDimension: 1280, quality: 0.86 });
+      const target: PendingImageDecision = {
+        fileName: processed.fileName,
+        mimeType: processed.mimeType,
+        dataUrl: processed.dataUrl,
+        base64: processed.base64,
+      };
+
+      if (!isAdmin) {
+        await runVisualSearch(target);
+        return;
+      }
+
+      setPendingImage(target);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'تعذر قراءة الصورة.');
+    }
   };
 
   const handleImageDecision = async (choice: 'add-to-store' | 'search-store') => {
@@ -508,12 +618,10 @@ export function StoreAssistantView({
           prompt: 'حلل صورة المنتج واقترح اسماً وتصنيفاً وسعراً ووصفاً جاهزاً للنشر في المتجر.',
         }),
       });
-      const data = (await res.json()) as {
+      const data = await safeParseJsonResponse<{
         summary?: string;
         products?: ExtractedProductDraft[];
-        error?: string;
-      };
-      if (!res.ok) throw new Error(data.error || 'تعذر تحليل الصورة.');
+      }>(res, 'تعذر تحليل الصورة.');
 
       const assistantMsg: RichAssistantMessage = {
         id: generateSafeId('msg'),
@@ -549,13 +657,109 @@ export function StoreAssistantView({
     }
     setErrorMsg(null);
 
-    if (file.size > 16 * 1024 * 1024) {
-      setErrorMsg('حجم الملف كبير جداً (الحد الأقصى 16 ميجابايت للمعالجة الفورية).');
+    if (kind !== 'video' && file.size > 16 * 1024 * 1024) {
+      setErrorMsg('حجم الملف كبير جداً (الحد الأقصى 16 ميجابايت للمعالجة المباشرة، أما الفيديو فيعمل بأي حجم).');
       return;
     }
 
     setAnalyzingMedia(true);
     try {
+      if (kind === 'video') {
+        const { frames } = await extractVideoKeyframes(file, {
+          maxFrames: 16,
+          maxWidth: 960,
+          quality: 0.82,
+        });
+
+        const { convId, currentMsgs } = await ensureActiveConv(`تحليل فيديو: ${file.name}`);
+        const userMsg: RichAssistantMessage = {
+          id: generateSafeId('msg'),
+          conversationId: convId,
+          ownerId: user?.uid || 'guest',
+          role: 'user',
+          text: `تم رفع فيديو (${file.name}) واستخراج ${frames.length} لقطة لقراءة أكواد المنتجات المكتوبة عليها.`,
+          provider: 'gemini',
+          model: 'gemini-4-hydrogen',
+          createdAtMs: Date.now(),
+          attachedImageDataUrl: frames[0]?.dataUrl,
+        };
+        await appendMessage(convId, userMsg, currentMsgs.length + 1);
+
+        const res = await fetch('/api/admin/ai/analyze-video-codes', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({
+            currency: storeProfile.currency,
+            notes: input.trim(),
+            frames: frames.map((f) => ({
+              id: f.id,
+              timestampSec: f.timestampSec,
+              timestampLabel: f.timestampLabel,
+              mimeType: f.mimeType,
+              base64: f.base64,
+            })),
+          }),
+        });
+        const data = await safeParseJsonResponse<{
+          summary?: string;
+          frames?: Array<{
+            id: string;
+            hasProductCode?: boolean;
+            codes?: string[];
+            productName?: string;
+            category?: string;
+            suggestedPrice?: number;
+            description?: string;
+          }>;
+        }>(res, 'تعذر تحليل الفيديو واستخراج الأكواد.');
+
+        const frameById = new Map(frames.map((f) => [f.id, f]));
+        const codedFrames = (data.frames || []).filter(
+          (f) => f.hasProductCode || (f.codes && f.codes.length > 0),
+        );
+        const sourceFrames = codedFrames.length > 0 ? codedFrames : (data.frames || []).slice(0, 4);
+
+        const drafts: ExtractedProductDraft[] = [];
+        const draftImages: Array<string | null> = [];
+
+        for (const item of sourceFrames) {
+          const orig = frameById.get(item.id);
+          const code = item.codes?.[0] || '';
+          drafts.push({
+            name: item.productName || (code ? `منتج ${code}` : `منتج من الفيديو (${orig?.timestampLabel || ''})`),
+            category: item.category || 'عام',
+            price: Number(item.suggestedPrice) || 0,
+            stock: 10,
+            sku: code || `VID-${orig?.index ?? 0}`,
+            description:
+              item.description ||
+              (code ? `منتج بالكود ${code} مستخرج من الفيديو` : 'منتج مستخرج من لقطة الفيديو'),
+          });
+          draftImages.push(orig?.dataUrl || null);
+        }
+
+        const assistantMsg: RichAssistantMessage = {
+          id: generateSafeId('msg'),
+          conversationId: convId,
+          ownerId: user?.uid || 'guest',
+          role: 'assistant',
+          text:
+            data.summary ||
+            `تم فحص ${frames.length} لقطة من الفيديو واستخراج ${codedFrames.length} صورة مكتوب عليها أكواد منتجات:`,
+          provider: 'gemini',
+          model: 'gemini-4-hydrogen',
+          createdAtMs: Date.now(),
+          extractedProducts: drafts,
+          extractedImages: draftImages,
+        };
+        await appendMessage(convId, assistantMsg, currentMsgs.length + 2);
+        setInput('');
+        return;
+      }
+
       const isTextDoc =
         kind === 'document' &&
         (file.type.startsWith('text/') ||
@@ -576,7 +780,7 @@ export function StoreAssistantView({
         mediaBase64 = dataUrl.split(',')[1] || '';
       }
 
-      const kindLabel = kind === 'video' ? 'فيديو' : kind === 'audio' ? 'ملف صوتي' : 'ملف';
+      const kindLabel = kind === 'audio' ? 'ملف صوتي' : 'ملف';
       const { convId, currentMsgs } = await ensureActiveConv(`تحليل ${kindLabel}: ${file.name}`);
 
       const userMsg: RichAssistantMessage = {
@@ -599,19 +803,17 @@ export function StoreAssistantView({
         },
         body: JSON.stringify({
           mediaBase64,
-          mimeType: file.type || (kind === 'video' ? 'video/mp4' : kind === 'audio' ? 'audio/mp3' : 'application/pdf'),
+          mimeType: file.type || (kind === 'audio' ? 'audio/mp3' : 'application/pdf'),
           textContent,
           fileName: file.name,
           currency: storeProfile.currency,
           prompt: input.trim(),
         }),
       });
-      const data = (await res.json()) as {
+      const data = await safeParseJsonResponse<{
         summary?: string;
         products?: ExtractedProductDraft[];
-        error?: string;
-      };
-      if (!res.ok) throw new Error(data.error || 'تعذر تحليل الملف.');
+      }>(res, 'تعذر تحليل الملف.');
 
       const assistantMsg: RichAssistantMessage = {
         id: generateSafeId('msg'),
@@ -640,7 +842,8 @@ export function StoreAssistantView({
       await onPublishProducts(
         msg.extractedProducts.map((draft, idx) => ({
           draft,
-          imageDataUrl: idx === 0 ? msg.attachedImageDataUrl || null : null,
+          imageDataUrl:
+            msg.extractedImages?.[idx] ?? (idx === 0 ? msg.attachedImageDataUrl || null : null),
         })),
       );
       setMessagesByConv((prev) => ({
@@ -649,6 +852,8 @@ export function StoreAssistantView({
           m.id === msg.id ? { ...m, published: true } : m,
         ),
       }));
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'تعذر نشر المنتجات في المتجر.');
     } finally {
       setPublishingMsgId(null);
     }
@@ -721,7 +926,13 @@ export function StoreAssistantView({
     if (!overrideText) setInput('');
     setSending(true);
 
-    const modelName = provider === 'groq' ? groqModel : 'gemini-4-hydrogen';
+    const persistedProvider: AiProvider = provider === 'groq' ? 'groq' : 'gemini';
+    const modelName =
+      provider === 'groq'
+        ? groqModel
+        : provider === 'openai_compatible'
+          ? 'openai-compatible'
+          : 'gemini-4-hydrogen';
     try {
       const { convId, currentMsgs } = await ensureActiveConv(content);
       const userMsg: RichAssistantMessage = {
@@ -730,7 +941,7 @@ export function StoreAssistantView({
         ownerId: user?.uid || 'guest',
         role: 'user',
         text: content.slice(0, SCHEMA_LIMITS.MESSAGE_MAX),
-        provider,
+        provider: persistedProvider,
         model: modelName,
         createdAtMs: Date.now(),
       };
@@ -741,7 +952,7 @@ export function StoreAssistantView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           provider,
-          model: modelName,
+          model: provider === 'groq' ? groqModel : undefined,
           messages: [...currentMsgs, userMsg].map((m) => ({ role: m.role, text: m.text })),
           catalog: products.map((p) => ({
             id: p.id,
@@ -755,7 +966,7 @@ export function StoreAssistantView({
       });
       const data = (await res.json()) as {
         reply?: string;
-        providerUsed?: AiProvider;
+        providerUsed?: AiProvider | 'openai_compatible';
         modelUsed?: string;
         error?: string;
       };
@@ -767,7 +978,7 @@ export function StoreAssistantView({
         ownerId: user?.uid || 'guest',
         role: 'assistant',
         text: data.reply,
-        provider: data.providerUsed || provider,
+        provider: data.providerUsed === 'groq' ? 'groq' : 'gemini',
         model: data.modelUsed || modelName,
         createdAtMs: Date.now(),
       };
@@ -814,6 +1025,7 @@ export function StoreAssistantView({
         ref={imageUploadRef}
         type="file"
         accept="image/*"
+        multiple={isAdmin}
         onChange={handleImageFileSelected}
         className="hidden"
       />
@@ -1001,6 +1213,19 @@ export function StoreAssistantView({
               >
                 Groq Llama 3.3
               </button>
+              {providerStatus.openaiCompatibleConfigured && (
+                <button
+                  type="button"
+                  onClick={() => onChangeProvider('openai_compatible')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    provider === 'openai_compatible'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  مزود AI مخصص
+                </button>
+              )}
             </div>
 
             {provider === 'groq' && (
@@ -1023,7 +1248,11 @@ export function StoreAssistantView({
               onChange={(e) => {
                 const v = e.target.value as VoiceName;
                 onChangeVoice(v);
-                if (user) updateUserPreferences(user, provider, v).catch(() => {});
+                if (user) {
+                  updateUserPreferences(user, provider === 'groq' ? 'groq' : 'gemini', v).catch(
+                    () => {},
+                  );
+                }
               }}
               className="px-2.5 py-1.5 text-xs bg-stone-100 dark:bg-slate-800 rounded-lg"
             >
@@ -1096,46 +1325,66 @@ export function StoreAssistantView({
 
                 {/* Quick Media Upload Cards */}
                 {isAdmin ? (
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                    <button
-                      type="button"
-                      onClick={() => imageUploadRef.current?.click()}
-                      className="p-4 bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl text-right space-y-2 transition-colors"
-                    >
-                      <ImageIcon className="w-5 h-5 text-teal-700 dark:text-teal-400" />
-                      <div className="text-sm font-semibold">رفع صورة</div>
-                      <p className="text-xs text-slate-500">إضافة منتج أو بحث بصري</p>
-                    </button>
+                  <div className="space-y-3">
+                    {onOpenMediaMatcher && (
+                      <button
+                        type="button"
+                        onClick={onOpenMediaMatcher}
+                        className="w-full p-4 bg-teal-50 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800 hover:border-teal-600 rounded-xl text-right flex items-center justify-between gap-3 transition-colors"
+                      >
+                        <div className="space-y-1">
+                          <div className="text-sm font-bold text-teal-900 dark:text-teal-200">
+                            محلل الفيديو ومطابقة الصور بالأكواد (أداة الأدمن المتخصصة)
+                          </div>
+                          <p className="text-xs text-teal-700 dark:text-teal-400">
+                            ارفع فيديو لاستخراج الصور المكتوب عليها أكواد المنتجات، وارفع صوراً متعددة لاستخراج الصور المطابقة ونشرها مباشرة للمتجر.
+                          </p>
+                        </div>
+                        <Video className="w-6 h-6 text-teal-700 dark:text-teal-300 shrink-0" />
+                      </button>
+                    )}
 
-                    <button
-                      type="button"
-                      onClick={() => videoUploadRef.current?.click()}
-                      className="p-4 bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl text-right space-y-2 transition-colors"
-                    >
-                      <Video className="w-5 h-5 text-teal-700 dark:text-teal-400" />
-                      <div className="text-sm font-semibold">رفع فيديو</div>
-                      <p className="text-xs text-slate-500">استخراج مواصفات المنتج</p>
-                    </button>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                      <button
+                        type="button"
+                        onClick={() => imageUploadRef.current?.click()}
+                        className="p-4 bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl text-right space-y-2 transition-colors"
+                      >
+                        <ImageIcon className="w-5 h-5 text-teal-700 dark:text-teal-400" />
+                        <div className="text-sm font-semibold">رفع صورة أو عدة صور</div>
+                        <p className="text-xs text-slate-500">إضافة للمتجر أو بحث بصري</p>
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={() => audioUploadRef.current?.click()}
-                      className="p-4 bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl text-right space-y-2 transition-colors"
-                    >
-                      <FileAudio className="w-5 h-5 text-teal-700 dark:text-teal-400" />
-                      <div className="text-sm font-semibold">رفع ملف صوتي</div>
-                      <p className="text-xs text-slate-500">تفريغ وتنظيم الطلبات</p>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => videoUploadRef.current?.click()}
+                        className="p-4 bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl text-right space-y-2 transition-colors"
+                      >
+                        <Video className="w-5 h-5 text-teal-700 dark:text-teal-400" />
+                        <div className="text-sm font-semibold">رفع فيديو</div>
+                        <p className="text-xs text-slate-500">استخراج لقطات الأكواد والمنتجات</p>
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={() => docUploadRef.current?.click()}
-                      className="p-4 bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl text-right space-y-2 transition-colors"
-                    >
-                      <FileText className="w-5 h-5 text-teal-700 dark:text-teal-400" />
-                      <div className="text-sm font-semibold">رفع ملف / كتالوج</div>
-                      <p className="text-xs text-slate-500">استيراد CSV / PDF / TXT</p>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => audioUploadRef.current?.click()}
+                        className="p-4 bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl text-right space-y-2 transition-colors"
+                      >
+                        <FileAudio className="w-5 h-5 text-teal-700 dark:text-teal-400" />
+                        <div className="text-sm font-semibold">رفع ملف صوتي</div>
+                        <p className="text-xs text-slate-500">تفريغ وتنظيم الطلبات</p>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => docUploadRef.current?.click()}
+                        className="p-4 bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl text-right space-y-2 transition-colors"
+                      >
+                        <FileText className="w-5 h-5 text-teal-700 dark:text-teal-400" />
+                        <div className="text-sm font-semibold">رفع ملف / كتالوج</div>
+                        <p className="text-xs text-slate-500">استيراد CSV / PDF / TXT</p>
+                      </button>
+                    </div>
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1251,21 +1500,35 @@ export function StoreAssistantView({
                           المنتجات المستخرجة ({msg.extractedProducts.length})
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                          {msg.extractedProducts.map((item, idx) => (
-                            <div
-                              key={idx}
-                              className="p-3.5 bg-stone-50 dark:bg-slate-900 border border-stone-200 dark:border-slate-800 rounded-xl space-y-1.5"
-                            >
-                              <div className="text-sm font-bold">{item.name}</div>
-                              <div className="text-xs text-slate-500 tabular-nums">
-                                {item.category} · {item.price} {storeProfile.currency} · المخزون:{' '}
-                                {item.stock}
+                          {msg.extractedProducts.map((item, idx) => {
+                            const thumb =
+                              msg.extractedImages?.[idx] ??
+                              (idx === 0 ? msg.attachedImageDataUrl || null : null);
+                            return (
+                              <div
+                                key={idx}
+                                className="p-3.5 bg-stone-50 dark:bg-slate-900 border border-stone-200 dark:border-slate-800 rounded-xl flex items-start gap-3"
+                              >
+                                {thumb && (
+                                  <img
+                                    src={thumb}
+                                    alt={item.name}
+                                    className="w-14 h-14 object-cover rounded-lg border border-stone-200 dark:border-slate-700 shrink-0"
+                                  />
+                                )}
+                                <div className="min-w-0 flex-1 space-y-1">
+                                  <div className="text-sm font-bold truncate">{item.name}</div>
+                                  <div className="text-xs text-slate-500 tabular-nums">
+                                    {item.category} · {item.price} {storeProfile.currency}
+                                    {item.sku ? ` · ${item.sku}` : ''}
+                                  </div>
+                                  <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-2">
+                                    {item.description}
+                                  </p>
+                                </div>
                               </div>
-                              <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-2">
-                                {item.description}
-                              </p>
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
 
                         {isAdmin && activeConvId && (

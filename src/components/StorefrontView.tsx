@@ -12,6 +12,7 @@ import {
   Trash2,
   Edit3,
   AlertCircle,
+  Video,
 } from 'lucide-react';
 import {
   type ProductItem,
@@ -20,6 +21,7 @@ import {
   type SocialChannel,
   generateSafeId,
 } from '../lib/firebase';
+import { compressImageFile, safeParseJsonResponse } from '../lib/mediaProcessing';
 
 export interface CartEntry {
   product: ProductItem;
@@ -41,6 +43,7 @@ interface StorefrontViewProps {
   onDeleteProduct: (productId: string) => Promise<void>;
   onPlaceOrder: (order: Omit<StoreOrderItem, 'createdAtMs' | 'updatedAtMs'>) => Promise<void>;
   onOpenAssistant: () => void;
+  onOpenMediaMatcher?: () => void;
 }
 
 const CURRENCY_LABELS: Record<string, string> = {
@@ -66,6 +69,7 @@ export function StorefrontView({
   onDeleteProduct,
   onPlaceOrder,
   onOpenAssistant,
+  onOpenMediaMatcher,
 }: StorefrontViewProps) {
   const [selectedCategory, setSelectedCategory] = useState('الكل');
   const [searchQuery, setSearchQuery] = useState('');
@@ -103,6 +107,7 @@ export function StorefrontView({
   const [formDesc, setFormDesc] = useState('');
   const [formImageDataUrl, setFormImageDataUrl] = useState<string | null>(null);
   const [savingProduct, setSavingProduct] = useState(false);
+  const [editorError, setEditorError] = useState<string | null>(null);
 
   const [justAddedId, setJustAddedId] = useState<string | null>(null);
 
@@ -171,20 +176,14 @@ export function StorefrontView({
     setVisualSearching(true);
     setVisualError(null);
     try {
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onloadend = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(reader.error);
-        reader.readAsDataURL(file);
-      });
-      const base64 = dataUrl.split(',')[1] || '';
+      const processed = await compressImageFile(file, { maxDimension: 1280, quality: 0.85 });
 
       const res = await fetch('/api/store/visual-search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          imageBase64: base64,
-          mimeType: file.type || 'image/jpeg',
+          imageBase64: processed.base64,
+          mimeType: processed.mimeType,
           catalog: products.map((p) => ({
             id: p.id,
             name: p.name,
@@ -195,14 +194,12 @@ export function StorefrontView({
           })),
         }),
       });
-      const data = (await res.json()) as {
+      const data = await safeParseJsonResponse<{
         found?: boolean;
         detectedItem?: string;
         analysis?: string;
         matchedIds?: string[];
-        error?: string;
-      };
-      if (!res.ok) throw new Error(data.error || 'تعذر البحث بالصورة.');
+      }>(res, 'تعذر البحث بالصورة.');
 
       const matchedIds = Array.isArray(data.matchedIds) ? data.matchedIds : [];
       const found = Boolean(data.found) && matchedIds.length > 0;
@@ -232,6 +229,7 @@ export function StorefrontView({
     setFormSku(`SKU-${Math.floor(1000 + Math.random() * 9000)}`);
     setFormDesc('');
     setFormImageDataUrl(null);
+    setEditorError(null);
     setEditorOpen(true);
   };
 
@@ -245,25 +243,28 @@ export function StorefrontView({
     setFormSku(p.sku);
     setFormDesc(p.description);
     setFormImageDataUrl(p.localImageDataUrl || null);
+    setEditorError(null);
     setEditorOpen(true);
   };
 
-  const handleEditorImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleEditorImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      if (typeof reader.result === 'string') {
-        setFormImageDataUrl(reader.result);
-      }
-    };
-    reader.readAsDataURL(file);
+    setEditorError(null);
+    try {
+      const processed = await compressImageFile(file, { maxDimension: 1280, quality: 0.86 });
+      setFormImageDataUrl(processed.dataUrl);
+    } catch (err) {
+      setEditorError(err instanceof Error ? err.message : 'تعذر قراءة أو ضغط صورة المنتج.');
+    }
   };
 
   const handleSubmitProduct = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isAdmin || !formName.trim() || savingProduct) return;
     setSavingProduct(true);
+    setEditorError(null);
     try {
       const id = editingProduct?.id || generateSafeId('prod');
       await onSaveProduct(
@@ -285,6 +286,8 @@ export function StorefrontView({
       );
       setEditorOpen(false);
       setActiveProduct(null);
+    } catch (err) {
+      setEditorError(err instanceof Error ? err.message : 'تعذر حفظ المنتج في المتجر.');
     } finally {
       setSavingProduct(false);
     }
@@ -436,14 +439,26 @@ export function StorefrontView({
               </button>
 
               {isAdmin && (
-                <button
-                  type="button"
-                  onClick={openAddModal}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl transition-colors whitespace-nowrap"
-                >
-                  <Plus className="w-4 h-4" />
-                  منتج جديد
-                </button>
+                <>
+                  {onOpenMediaMatcher && (
+                    <button
+                      type="button"
+                      onClick={onOpenMediaMatcher}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-teal-800 dark:text-teal-200 bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 hover:border-teal-600 rounded-xl transition-colors whitespace-nowrap"
+                    >
+                      <Video className="w-4 h-4" />
+                      رفع صور/فيديو للمتجر
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={openAddModal}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl transition-colors whitespace-nowrap"
+                  >
+                    <Plus className="w-4 h-4" />
+                    منتج جديد
+                  </button>
+                </>
               )}
 
               <button
@@ -859,7 +874,33 @@ export function StorefrontView({
                   onChange={handleEditorImageUpload}
                   className="w-full text-xs text-slate-600 dark:text-slate-300"
                 />
+                {formImageDataUrl && (
+                  <div className="mt-2.5 flex items-center gap-3 p-2 bg-stone-50 dark:bg-slate-900 border border-stone-200 dark:border-slate-800 rounded-xl">
+                    <img
+                      src={formImageDataUrl}
+                      alt="معاينة صورة المنتج"
+                      className="w-16 h-16 object-cover rounded-lg border border-stone-200 dark:border-slate-700 shrink-0"
+                    />
+                    <div className="flex-1 text-xs text-slate-500">
+                      تم تجهيز الصورة وضغطها للحفظ في المتجر.
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setFormImageDataUrl(null)}
+                      className="px-2.5 py-1 text-xs text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg"
+                    >
+                      إزالة
+                    </button>
+                  </div>
+                )}
               </div>
+
+              {editorError && (
+                <div className="p-3 bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 rounded-xl text-xs text-rose-700 dark:text-rose-300 flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{editorError}</span>
+                </div>
+              )}
             </div>
 
             <div className="flex items-center justify-end gap-2 pt-2">

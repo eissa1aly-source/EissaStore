@@ -1,10 +1,13 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { ChevronLeft, ChevronRight, Edit3, Lock, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Edit3, Eye, EyeOff, Lock, X } from 'lucide-react';
 import {
   auth,
+  clearDriveAccessToken,
+  getDriveAccessToken,
   testConnection,
   signInWithGoogle,
+  signInWithGoogleDrive,
   signOutUser,
   ensureUserProfile,
   fetchOrCreateStoreProfile,
@@ -19,6 +22,8 @@ import {
   fetchUserInquiries,
   saveCloudInquiry,
   deleteCloudInquiry,
+  fetchEncryptedAdminVault,
+  saveEncryptedAdminVault,
   generateSafeId,
   DEFAULT_STORE_PROFILE,
   STARTER_PRODUCTS,
@@ -41,11 +46,26 @@ import { StoreAssistantView } from './components/StoreAssistantView';
 import { ChannelsAndOrdersView } from './components/ChannelsAndOrdersView';
 import { ImageStudio } from './components/ImageStudio';
 import { FreeStackGuide } from './components/FreeStackGuide';
+import { AdminVaultPanel } from './components/AdminVaultPanel';
+import { FreeCloudStorageTab } from './components/FreeCloudStorageTab';
+import { AdminMediaMatcherView } from './components/AdminMediaMatcherView';
+import { SCHEMA_LIMITS } from './lib/firebase';
 
-type ActiveTab = 'store' | 'assistant' | 'channels' | 'images' | 'guide';
+type ActiveTab =
+  | 'store'
+  | 'mediaMatcher'
+  | 'assistant'
+  | 'channels'
+  | 'images'
+  | 'vault'
+  | 'storage'
+  | 'guide';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('store');
+  const [vaultInitialTab, setVaultInitialTab] = useState<
+    'variables' | 'ai' | 'databases' | 'diagnose' | 'backup'
+  >('variables');
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
@@ -57,16 +77,20 @@ export default function App() {
   const [adminModalOpen, setAdminModalOpen] = useState(false);
   const [adminSetupRequired, setAdminSetupRequired] = useState(false);
   const [adminPasswordInput, setAdminPasswordInput] = useState('');
+  const [showAdminPassword, setShowAdminPassword] = useState(false);
   const [adminAuthError, setAdminAuthError] = useState<string | null>(null);
   const [adminAuthLoading, setAdminAuthLoading] = useState(false);
 
-  const [provider, setProvider] = useState<AiProvider>('gemini');
+  const [provider, setProvider] = useState<AiProvider | 'openai_compatible'>('gemini');
   const [voiceName, setVoiceName] = useState<VoiceName>('Kore');
   const [providerStatus, setProviderStatus] = useState({
     geminiConfigured: true,
     groqConfigured: false,
+    openaiCompatibleConfigured: false,
+    supabaseConfigured: false,
     whatsappWebhookConfigured: false,
   });
+  const [dbFailoverNotice, setDbFailoverNotice] = useState<string | null>(null);
 
   const [storeProfile, setStoreProfile] = useState<StoreProfileItem>(DEFAULT_STORE_PROFILE);
   const [products, setProducts] = useState<ProductItem[]>(STARTER_PRODUCTS);
@@ -127,26 +151,101 @@ export default function App() {
     }
   }, [isDark]);
 
-  useEffect(() => {
-    testConnection().then(setFirestoreConnected);
+  const refreshProviderStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/providers');
+      const data = await res.json();
+      setProviderStatus({
+        geminiConfigured: Boolean(data.geminiConfigured),
+        groqConfigured: Boolean(data.groqConfigured),
+        openaiCompatibleConfigured: Boolean(data.openaiCompatibleConfigured),
+        supabaseConfigured: Boolean(data.supabaseConfigured),
+        whatsappWebhookConfigured: Boolean(data.whatsappWebhookConfigured),
+      });
+    } catch {
+      // Non-fatal
+    }
+  }, []);
 
-    fetch('/api/providers')
-      .then((res) => res.json())
-      .then((data) => {
-        setProviderStatus({
-          geminiConfigured: Boolean(data.geminiConfigured),
-          groqConfigured: Boolean(data.groqConfigured),
-          whatsappWebhookConfigured: Boolean(data.whatsappWebhookConfigured),
+  const syncEncryptedVaultBackup = useCallback(async () => {
+    await refreshProviderStatus();
+    if (!adminToken || !user) return;
+    try {
+      const res = await fetch('/api/admin/vault/export-encrypted', {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      const data = (await res.json()) as { encryptedBlob?: string };
+      if (res.ok && data.encryptedBlob) {
+        await saveEncryptedAdminVault(user.uid, data.encryptedBlob);
+      }
+    } catch {
+      // Non-fatal backup
+    }
+  }, [adminToken, user, refreshProviderStatus]);
+
+  const hydrateSupabaseCatalog = useCallback(async () => {
+    try {
+      const res = await fetch('/api/store/catalog-sync');
+      const data = (await res.json()) as { products?: ProductItem[] };
+      if (Array.isArray(data.products) && data.products.length > 0) {
+        const hydrated = await Promise.all(
+          data.products.map(async (p) => ({
+            ...p,
+            currency: (p.currency || 'EGP') as ProductItem['currency'],
+            localImageDataUrl: p.hasLocalImage ? await getLocalImageBlob(`prod_${p.id}`) : null,
+            createdAtMs: p.createdAtMs || Date.now(),
+            updatedAtMs: p.updatedAtMs || Date.now(),
+          })),
+        );
+        setProducts((prev) => {
+          const existingIds = new Set(hydrated.map((x) => x.id));
+          const remaining = prev.filter(
+            (x) => !existingIds.has(x.id) && x.id.startsWith('starter_'),
+          );
+          return [...hydrated, ...remaining];
         });
+      }
+    } catch {
+      // Non-fatal Supabase read
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!adminToken || !user) return;
+    let cancelled = false;
+    fetchEncryptedAdminVault(user.uid)
+      .then(async (blob) => {
+        if (!blob || cancelled) return;
+        await fetch('/api/admin/vault/import-encrypted', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({ encryptedBlob: blob }),
+        });
+        if (!cancelled) {
+          await refreshProviderStatus();
+          await hydrateSupabaseCatalog();
+        }
       })
       .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [adminToken, user, refreshProviderStatus, hydrateSupabaseCatalog]);
+
+  useEffect(() => {
+    testConnection().then(setFirestoreConnected);
+    refreshProviderStatus();
+    hydrateSupabaseCatalog();
 
     const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
       setUser(nextUser);
       if (nextUser) {
         try {
           const [prefs, profile, cloudProducts, cloudOrders, cloudInquiries] = await Promise.all([
-            ensureUserProfile(nextUser, provider, voiceName),
+            ensureUserProfile(nextUser, 'gemini', voiceName),
             fetchOrCreateStoreProfile(nextUser.uid),
             fetchUserProducts(nextUser.uid),
             fetchUserOrders(nextUser.uid),
@@ -175,8 +274,12 @@ export default function App() {
           // Non-fatal sync fallback
         }
       } else {
+        clearDriveAccessToken();
         setStoreProfile(DEFAULT_STORE_PROFILE);
-        setProducts(STARTER_PRODUCTS);
+        setProducts((prev) => {
+          const nonStarter = prev.filter((p) => !p.id.startsWith('starter_'));
+          return nonStarter.length > 0 ? prev : STARTER_PRODUCTS;
+        });
         setOrders([]);
         setInquiries([]);
       }
@@ -184,7 +287,19 @@ export default function App() {
     });
 
     return unsubscribe;
-  }, []);
+  }, [refreshProviderStatus, hydrateSupabaseCatalog]);
+
+  const firebaseMetrics = useMemo(() => {
+    const cloudCatalog = products.map(({ localImageDataUrl: _omit, ...rest }) => rest);
+    const bytes = new TextEncoder().encode(
+      JSON.stringify({ cloudCatalog, orders, inquiries, storeProfile }),
+    ).length;
+    return {
+      connected: firestoreConnected,
+      usedBytes: bytes,
+      recordCount: products.length + orders.length + inquiries.length,
+    };
+  }, [firestoreConnected, products, orders, inquiries, storeProfile]);
 
   const handleAuthAction = async () => {
     if (authBusy) return;
@@ -202,8 +317,17 @@ export default function App() {
     }
   };
 
+  const handleConnectGoogleDrive = useCallback(async (): Promise<string | null> => {
+    const existing = getDriveAccessToken();
+    if (existing) return existing;
+    const res = await signInWithGoogleDrive();
+    setUser(res.user);
+    return res.accessToken;
+  }, []);
+
   const openAdminAuthModal = async () => {
     setAdminPasswordInput('');
+    setShowAdminPassword(false);
     setAdminAuthError(null);
     setAdminModalOpen(true);
     try {
@@ -240,6 +364,7 @@ export default function App() {
       }
       setAdminToken(data.token);
       setAdminPasswordInput('');
+      setShowAdminPassword(false);
       setAdminModalOpen(false);
     } catch (err) {
       setAdminAuthError(err instanceof Error ? err.message : 'فشل تسجيل دخول الأدمن.');
@@ -250,7 +375,12 @@ export default function App() {
 
   const handleAdminLogout = () => {
     setAdminToken(null);
-    if (activeTab === 'channels' || activeTab === 'images') {
+    if (
+      activeTab === 'mediaMatcher' ||
+      activeTab === 'channels' ||
+      activeTab === 'images' ||
+      activeTab === 'vault'
+    ) {
       setActiveTab('store');
     }
   };
@@ -261,15 +391,34 @@ export default function App() {
   ) => {
     if (!isAdmin) return;
     const ownerId = user?.uid || 'guest';
+    const cleanName = (draft.name || 'منتج جديد').trim().slice(0, SCHEMA_LIMITS.PRODUCT_NAME_MAX);
+    const cleanCategory = (draft.category || 'عام').trim().slice(0, SCHEMA_LIMITS.CATEGORY_MAX);
+    const cleanSku = (draft.sku || '').trim().slice(0, SCHEMA_LIMITS.SKU_MAX);
+    const cleanDescription = (draft.description || cleanName)
+      .trim()
+      .slice(0, SCHEMA_LIMITS.DESCRIPTION_MAX);
+    const cleanStaticUrl = (draft.staticImageUrl || '')
+      .trim()
+      .slice(0, SCHEMA_LIMITS.STATIC_URL_MAX);
+
     const fullItem: ProductItem = {
       ...draft,
+      name: cleanName,
+      category: cleanCategory,
+      sku: cleanSku,
+      description: cleanDescription,
+      staticImageUrl: cleanStaticUrl,
       ownerId,
       createdAtMs: Date.now(),
       updatedAtMs: Date.now(),
     };
 
     if (draft.localImageDataUrl) {
-      await saveLocalImageBlob(`prod_${draft.id}`, draft.localImageDataUrl);
+      try {
+        await saveLocalImageBlob(`prod_${draft.id}`, draft.localImageDataUrl);
+      } catch {
+        // Non-fatal IndexedDB cache error; keep in-memory image
+      }
     }
 
     setProducts((prev) => {
@@ -280,24 +429,57 @@ export default function App() {
       return [fullItem, ...prev];
     });
 
+    const cloudPayload = {
+      id: fullItem.id,
+      ownerId: user?.uid || 'store',
+      name: fullItem.name,
+      category: fullItem.category,
+      price: fullItem.price,
+      currency: fullItem.currency,
+      stock: fullItem.stock,
+      sku: fullItem.sku,
+      description: fullItem.description,
+      hasLocalImage: Boolean(fullItem.localImageDataUrl),
+      staticImageUrl: fullItem.staticImageUrl,
+    };
+
     if (user) {
-      const cloudPayload = {
-        id: fullItem.id,
-        ownerId: user.uid,
-        name: fullItem.name,
-        category: fullItem.category,
-        price: fullItem.price,
-        currency: fullItem.currency,
-        stock: fullItem.stock,
-        sku: fullItem.sku,
-        description: fullItem.description,
-        hasLocalImage: Boolean(fullItem.localImageDataUrl),
-        staticImageUrl: fullItem.staticImageUrl,
-      };
-      if (isNew || draft.ownerId === 'guest') {
-        await saveCloudProduct(cloudPayload);
-      } else {
-        await updateCloudProduct(cloudPayload);
+      try {
+        if (isNew || draft.ownerId === 'guest') {
+          await saveCloudProduct({ ...cloudPayload, ownerId: user.uid });
+        } else {
+          await updateCloudProduct({ ...cloudPayload, ownerId: user.uid });
+        }
+      } catch {
+        setDbFailoverNotice(
+          'تم حفظ المنتج محلياً وفي المتجر بنجاح، وتعذرت المزامنة السحابية مع Firestore مؤقتاً.',
+        );
+        window.setTimeout(() => setDbFailoverNotice(null), 5000);
+      }
+    }
+
+    if (adminToken) {
+      try {
+        const res = await fetch('/api/admin/store/sync-product', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify(cloudPayload),
+        });
+        const syncRes = (await res.json()) as {
+          failoverUsed?: boolean;
+          targetDbId?: string | null;
+        };
+        if (syncRes.failoverUsed && syncRes.targetDbId) {
+          setDbFailoverNotice(
+            'تم التحويل تلقائياً إلى قاعدة Supabase الاحتياطية بعد امتلاء القاعدة الأساسية.',
+          );
+          window.setTimeout(() => setDbFailoverNotice(null), 5000);
+        }
+      } catch {
+        // Non-fatal Supabase mirror
       }
     }
   };
@@ -310,6 +492,12 @@ export default function App() {
     await deleteLocalImageBlob(`prod_${productId}`);
     if (user && target && target.ownerId === user.uid) {
       await deleteCloudProduct(productId);
+    }
+    if (adminToken) {
+      fetch(`/api/admin/store/sync-product/${encodeURIComponent(productId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      }).catch(() => {});
     }
   };
 
@@ -329,17 +517,29 @@ export default function App() {
     if (!isAdmin) return;
     for (const entry of drafts) {
       const id = generateSafeId('prod');
+      const cleanName = (entry.draft.name || 'منتج جديد')
+        .trim()
+        .slice(0, SCHEMA_LIMITS.PRODUCT_NAME_MAX);
+      const cleanSku = (
+        entry.draft.sku || `SKU-${Math.floor(1000 + Math.random() * 9000)}`
+      )
+        .trim()
+        .slice(0, SCHEMA_LIMITS.SKU_MAX);
       await handleSaveProduct(
         {
           id,
           ownerId: user?.uid || 'guest',
-          name: entry.draft.name || 'منتج جديد',
-          category: entry.draft.category || 'عام',
+          name: cleanName,
+          category: (entry.draft.category || 'عام')
+            .trim()
+            .slice(0, SCHEMA_LIMITS.CATEGORY_MAX),
           price: Number(entry.draft.price) || 0,
           currency: storeProfile.currency,
           stock: Math.max(0, Math.floor(Number(entry.draft.stock) || 10)),
-          sku: entry.draft.sku || `SKU-${Math.floor(1000 + Math.random() * 9000)}`,
-          description: entry.draft.description || entry.draft.name || 'منتج مضاف عبر الذكاء الاصطناعي',
+          sku: cleanSku,
+          description: (entry.draft.description || cleanName)
+            .trim()
+            .slice(0, SCHEMA_LIMITS.DESCRIPTION_MAX),
           hasLocalImage: Boolean(entry.imageDataUrl),
           staticImageUrl: '',
           localImageDataUrl: entry.imageDataUrl || null,
@@ -386,6 +586,11 @@ export default function App() {
     if (user) {
       await createCloudOrder({ ...order, ownerId: user.uid });
     }
+    fetch('/api/store/sync-order', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...order, ownerId: user?.uid || 'guest' }),
+    }).catch(() => {});
   };
 
   const handleUpdateOrderStatus = async (orderId: string, status: OrderStatus) => {
@@ -419,6 +624,16 @@ export default function App() {
     setInquiries((prev) => [full, ...prev]);
     if (user) {
       await saveCloudInquiry({ ...item, ownerId: user.uid });
+    }
+    if (adminToken) {
+      fetch('/api/admin/store/sync-inquiry', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ ...item, ownerId: user?.uid || 'guest' }),
+      }).catch(() => {});
     }
   };
 
@@ -543,6 +758,17 @@ export default function App() {
               <>
                 <button
                   type="button"
+                  onClick={() => setActiveTab('mediaMatcher')}
+                  className={`py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                    activeTab === 'mediaMatcher'
+                      ? 'border-teal-700 text-slate-900 dark:text-slate-50'
+                      : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  }`}
+                >
+                  رفع وتحليل الفيديو
+                </button>
+                <button
+                  type="button"
                   onClick={() => setActiveTab('channels')}
                   className={`py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                     activeTab === 'channels'
@@ -563,8 +789,33 @@ export default function App() {
                 >
                   استوديو الصور
                 </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setVaultInitialTab('variables');
+                    setActiveTab('vault');
+                  }}
+                  className={`py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                    activeTab === 'vault'
+                      ? 'border-teal-700 text-slate-900 dark:text-slate-50'
+                      : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  }`}
+                >
+                  المتغيرات والتوكينات
+                </button>
               </>
             )}
+            <button
+              type="button"
+              onClick={() => setActiveTab('storage')}
+              className={`py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'storage'
+                  ? 'border-teal-700 text-slate-900 dark:text-slate-50'
+                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              مواقع الحفظ المجانية
+            </button>
             <button
               type="button"
               onClick={() => setActiveTab('guide')}
@@ -592,6 +843,15 @@ export default function App() {
         </header>
 
         <main className="flex-1 flex flex-col">
+          {dbFailoverNotice && (
+            <div className="bg-amber-50 dark:bg-amber-950/40 border-b border-amber-200 dark:border-amber-800 px-4 sm:px-6 py-2 text-xs text-amber-900 dark:text-amber-200 flex items-center justify-between gap-3">
+              <span>{dbFailoverNotice}</span>
+              <button type="button" onClick={() => setDbFailoverNotice(null)}>
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {activeTab === 'store' && (
             <StorefrontView
               isAdmin={isAdmin}
@@ -605,6 +865,16 @@ export default function App() {
               onDeleteProduct={handleDeleteProduct}
               onPlaceOrder={handlePlaceOrder}
               onOpenAssistant={() => setActiveTab('assistant')}
+              onOpenMediaMatcher={isAdmin ? () => setActiveTab('mediaMatcher') : undefined}
+            />
+          )}
+
+          {isAdmin && activeTab === 'mediaMatcher' && (
+            <AdminMediaMatcherView
+              adminToken={adminToken}
+              currency={storeProfile.currency}
+              onPublishProducts={handlePublishExtractedProducts}
+              onOpenStorefront={() => setActiveTab('store')}
             />
           )}
 
@@ -626,16 +896,20 @@ export default function App() {
               products={products}
               onPublishProducts={handlePublishExtractedProducts}
               onOpenStorefront={() => setActiveTab('store')}
+              onOpenMediaMatcher={isAdmin ? () => setActiveTab('mediaMatcher') : undefined}
             />
           )}
 
           {isAdmin && activeTab === 'channels' && (
             <ChannelsAndOrdersView
               adminToken={adminToken}
+              googleUser={user}
               googleUserEmail={user?.email || null}
               authReady={authReady}
               authBusy={authBusy}
               onGoogleAuthAction={handleAuthAction}
+              onConnectGoogleDrive={handleConnectGoogleDrive}
+              onOpenFreeCloudTab={() => setActiveTab('storage')}
               storeProfile={storeProfile}
               onSaveStoreProfile={handleSaveStoreProfile}
               products={products}
@@ -647,11 +921,49 @@ export default function App() {
               provider={provider}
               voiceName={voiceName}
               whatsappWebhookConfigured={providerStatus.whatsappWebhookConfigured}
+              firebaseMetrics={firebaseMetrics}
+              onVaultChanged={syncEncryptedVaultBackup}
             />
           )}
 
           {isAdmin && activeTab === 'images' && (
             <ImageStudio adminToken={adminToken} user={user} authReady={authReady} />
+          )}
+
+          {isAdmin && activeTab === 'vault' && (
+            <div className="max-w-6xl w-full mx-auto px-4 sm:px-6 py-8 space-y-6">
+              <div className="space-y-1">
+                <h1 className="text-2xl sm:text-3xl font-bold text-slate-900 dark:text-slate-50">
+                  صفحة المتغيرات والتوكينات ومفاتيح الـ API
+                </h1>
+                <p className="text-sm text-slate-600 dark:text-slate-400">
+                  سجّل جميع المتغيرات، التوكينات، مفاتيح الذكاء وقواعد البيانات مع دعم اللصق السريع وتنزيل نسخة كاملة أو حفظها على Google Drive.
+                </p>
+              </div>
+              <AdminVaultPanel
+                adminToken={adminToken}
+                firebaseMetrics={firebaseMetrics}
+                onVaultChanged={syncEncryptedVaultBackup}
+                initialSectionTab={vaultInitialTab}
+                googleUser={user}
+                onConnectGoogleDrive={handleConnectGoogleDrive}
+                products={products}
+                orders={orders}
+                inquiries={inquiries}
+                storeProfile={storeProfile}
+                onOpenFreeCloudTab={() => setActiveTab('storage')}
+              />
+            </div>
+          )}
+
+          {activeTab === 'storage' && (
+            <FreeCloudStorageTab
+              isAdmin={isAdmin}
+              onOpenDriveHub={() => {
+                setVaultInitialTab('backup');
+                setActiveTab('vault');
+              }}
+            />
           )}
 
           {activeTab === 'guide' && (
@@ -683,16 +995,27 @@ export default function App() {
                   ? 'لم يتم ضبط كلمة مرور للأدمن بعد على الخادم. أدخل كلمة المرور التي تريد اعتمادها لإدارة المتجر ورفع المنتجات وتعديلها.'
                   : 'أدخل كلمة مرور الأدمن للوصول إلى رفع الصور والملفات وإضافة المنتجات وتعديلها وحذفها.'}
               </p>
-              <input
-                type="password"
-                required
-                autoFocus
-                dir="ltr"
-                value={adminPasswordInput}
-                onChange={(e) => setAdminPasswordInput(e.target.value)}
-                placeholder="كلمة مرور الأدمن"
-                className="w-full px-3 py-2.5 text-sm bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 rounded-xl"
-              />
+              <div className="relative">
+                <input
+                  type={showAdminPassword ? 'text' : 'password'}
+                  required
+                  autoFocus
+                  dir="ltr"
+                  value={adminPasswordInput}
+                  onChange={(e) => setAdminPasswordInput(e.target.value)}
+                  placeholder="كلمة مرور الأدمن"
+                  className="w-full pl-10 pr-3 py-2.5 text-sm font-mono bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 rounded-xl"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowAdminPassword((p) => !p)}
+                  className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors"
+                  aria-label={showAdminPassword ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
+                  title={showAdminPassword ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
+                >
+                  {showAdminPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
               {adminAuthError && (
                 <div className="text-xs text-rose-600 dark:text-rose-400">{adminAuthError}</div>
               )}

@@ -28,8 +28,55 @@ const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 
+export const GOOGLE_DRIVE_SCOPES = [
+  'https://www.googleapis.com/auth/drive.file',
+] as const;
+
 const googleProvider = new GoogleAuthProvider();
-googleProvider.setCustomParameters({ prompt: 'select_account' });
+for (const scope of GOOGLE_DRIVE_SCOPES) {
+  googleProvider.addScope(scope);
+}
+googleProvider.setCustomParameters({
+  prompt: 'select_account',
+  include_granted_scopes: 'true',
+});
+
+const googleDriveProvider = new GoogleAuthProvider();
+for (const scope of GOOGLE_DRIVE_SCOPES) {
+  googleDriveProvider.addScope(scope);
+}
+googleDriveProvider.setCustomParameters({
+  prompt: 'consent select_account',
+  include_granted_scopes: 'true',
+});
+
+// Keep Google OAuth access token strictly in JS memory (never localStorage/sessionStorage)
+let cachedDriveAccessToken: string | null = null;
+
+export function getDriveAccessToken(): string | null {
+  return cachedDriveAccessToken;
+}
+
+export function clearDriveAccessToken(): void {
+  cachedDriveAccessToken = null;
+}
+
+async function verifyDriveAccessTokenScope(accessToken: string): Promise<boolean> {
+  try {
+    const res = await fetch(
+      `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(accessToken)}`,
+    );
+    if (!res.ok) return false;
+    const data = (await res.json()) as { scope?: string };
+    const scopes = String(data.scope || '').split(/\s+/);
+    return (
+      scopes.includes('https://www.googleapis.com/auth/drive.file') ||
+      scopes.includes('https://www.googleapis.com/auth/drive')
+    );
+  } catch {
+    return true;
+  }
+}
 
 export async function testConnection(): Promise<boolean> {
   try {
@@ -38,6 +85,15 @@ export async function testConnection(): Promise<boolean> {
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.error('Please check your Firebase configuration.');
+      return false;
+    }
+    if (
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      (error as { code?: string }).code === 'permission-denied'
+    ) {
+      return true;
     }
     return false;
   }
@@ -295,10 +351,33 @@ function timestampToMs(ts: unknown): number {
 
 export async function signInWithGoogle(): Promise<User> {
   const result = await signInWithPopup(auth, googleProvider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  if (credential?.accessToken) {
+    const hasDriveScope = await verifyDriveAccessTokenScope(credential.accessToken);
+    cachedDriveAccessToken = hasDriveScope ? credential.accessToken : null;
+  }
   return result.user;
 }
 
+export async function signInWithGoogleDrive(): Promise<{ user: User; accessToken: string }> {
+  const result = await signInWithPopup(auth, googleDriveProvider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  if (!credential?.accessToken) {
+    throw new Error('تعذر الحصول على تصريح الوصول لـ Google Drive من نافذة تسجيل الدخول.');
+  }
+  const hasDriveScope = await verifyDriveAccessTokenScope(credential.accessToken);
+  if (!hasDriveScope) {
+    cachedDriveAccessToken = null;
+    throw new Error(
+      'لم يتم تحديد صلاحية Google Drive في نافذة جوجل. يرجى إعادة المحاولة وتحديد مربع الموافقة على الوصول لملفات Google Drive.',
+    );
+  }
+  cachedDriveAccessToken = credential.accessToken;
+  return { user: result.user, accessToken: credential.accessToken };
+}
+
 export async function signOutUser(): Promise<void> {
+  cachedDriveAccessToken = null;
   await signOut(auth);
 }
 
@@ -843,5 +922,30 @@ export async function deleteCloudImageRecord(imageId: string): Promise<void> {
     await deleteDoc(doc(db, 'imageHistory', imageId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function fetchEncryptedAdminVault(uid: string): Promise<string | null> {
+  const path = `adminVaults/${uid}`;
+  try {
+    const snap = await getDocFromServer(doc(db, 'adminVaults', uid));
+    if (!snap.exists()) return null;
+    const blob = snap.data()?.encryptedBlob;
+    return typeof blob === 'string' && blob.startsWith('v1:') ? blob : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveEncryptedAdminVault(uid: string, encryptedBlob: string): Promise<void> {
+  const path = `adminVaults/${uid}`;
+  try {
+    await setDoc(doc(db, 'adminVaults', uid), {
+      uid,
+      encryptedBlob: encryptedBlob.slice(0, 64000),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
   }
 }

@@ -138,6 +138,17 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "ownerId", "prompt", "refinedPrompt", "engine", "aspectRatio", "style", "createdAt"]
+    },
+    "AdminVault": {
+      "title": "AdminVault",
+      "description": "Server-side AES-256-GCM encrypted admin credentials vault blob.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "encryptedBlob": { "type": "string", "minLength": 1, "maxLength": 64000 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "encryptedBlob", "updatedAt"]
     }
   },
   "firestore": {
@@ -172,6 +183,10 @@
     "/imageHistory/{imageId}": {
       "schema": { "$ref": "#/entities/ImageRecord" },
       "description": "Metadata records for user-generated images."
+    },
+    "/adminVaults/{userId}": {
+      "schema": { "$ref": "#/entities/AdminVault" },
+      "description": "AES-256-GCM encrypted admin vault ciphertext."
     }
   }
 }
