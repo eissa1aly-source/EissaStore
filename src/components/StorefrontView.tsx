@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ShoppingBag,
   Search,
@@ -13,6 +13,8 @@ import {
   Edit3,
   AlertCircle,
   Video,
+  Copy,
+  ExternalLink,
 } from 'lucide-react';
 import {
   type ProductItem,
@@ -123,6 +125,32 @@ export function StorefrontView({
 
   const [justAddedId, setJustAddedId] = useState<string | null>(null);
 
+  // Store & Product Sharing Modal State
+  const [shareTarget, setShareTarget] = useState<
+    { kind: 'store' } | { kind: 'product'; product: ProductItem } | null
+  >(null);
+  const [shareCopied, setShareCopied] = useState(false);
+  const [nativeShareNote, setNativeShareNote] = useState<string | null>(null);
+  const urlProductHandledRef = useRef(false);
+
+  useEffect(() => {
+    if (urlProductHandledRef.current || products.length === 0) return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const pid = params.get('product');
+      if (pid) {
+        const match = products.find((p) => p.id === pid);
+        if (match) {
+          urlProductHandledRef.current = true;
+          setDetailQty(1);
+          setActiveProduct(match);
+        }
+      }
+    } catch {
+      // ignore invalid URL search
+    }
+  }, [products]);
+
   const categories = useMemo(() => {
     const set = new Set<string>(['الكل']);
     products.forEach((p) => {
@@ -178,6 +206,34 @@ export function StorefrontView({
       return storeProfile.facebookPageUrl.trim();
     }
     return 'https://www.facebook.com';
+  };
+
+  const openShareModal = (target: { kind: 'store' } | { kind: 'product'; product: ProductItem }) => {
+    setShareCopied(false);
+    setNativeShareNote(null);
+    setShareTarget(target);
+  };
+
+  const getShareInfo = (
+    target: { kind: 'store' } | { kind: 'product'; product: ProductItem },
+  ) => {
+    const baseUrl =
+      typeof window !== 'undefined'
+        ? `${window.location.origin}${window.location.pathname}`
+        : '';
+    if (target.kind === 'store') {
+      const url = baseUrl;
+      const title = storeProfile.storeName;
+      const text = `تصفح منتجات ${storeProfile.storeName} — ${storeProfile.storeTagline}`;
+      return { url, title, text };
+    }
+    const p = target.product;
+    const url = baseUrl ? `${baseUrl}?product=${encodeURIComponent(p.id)}` : '';
+    const title = `${p.name} | ${storeProfile.storeName}`;
+    const text = `${p.name} بسعر ${formatPrice(p.price, p.currency)}${
+      p.sku ? ` (كود: ${p.sku})` : ''
+    } — متوفر الآن في ${storeProfile.storeName}`;
+    return { url, title, text };
   };
 
   const executeVisualSearch = async (processed: ProcessedImagePayload) => {
@@ -394,11 +450,21 @@ export function StorefrontView({
               </button>
               <button
                 type="button"
-                onClick={onOpenAssistant}
-                className="text-sm font-medium text-teal-700 dark:text-teal-400 hover:underline px-2 py-2 whitespace-nowrap"
+                onClick={() => openShareModal({ kind: 'store' })}
+                className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-teal-800 dark:text-teal-200 bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 hover:border-teal-600 rounded-xl transition-colors whitespace-nowrap"
               >
-                {isAdmin ? 'رفع ملفات للمساعد الذكي' : 'اسأل مساعد التسوق'}
+                <Share2 className="w-4 h-4" />
+                مشاركة المتجر
               </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={onOpenAssistant}
+                  className="text-sm font-medium text-teal-700 dark:text-teal-400 hover:underline px-2 py-2 whitespace-nowrap"
+                >
+                  رفع ملفات للمساعد الذكي
+                </button>
+              )}
             </div>
           </div>
 
@@ -461,6 +527,15 @@ export function StorefrontView({
               >
                 <Camera className="w-4 h-4 text-teal-700 dark:text-teal-400" />
                 بحث بصورة
+              </button>
+
+              <button
+                type="button"
+                onClick={() => openShareModal({ kind: 'store' })}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 hover:border-teal-600 rounded-xl transition-colors whitespace-nowrap"
+              >
+                <Share2 className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                مشاركة
               </button>
 
               {isAdmin && (
@@ -653,7 +728,16 @@ export function StorefrontView({
                           {formatPrice(product.price, product.currency)}
                         </span>
 
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => openShareModal({ kind: 'product', product })}
+                            className="p-2 text-slate-600 dark:text-slate-300 hover:text-teal-700 dark:hover:text-teal-400 bg-stone-100 dark:bg-slate-800 rounded-lg transition-colors"
+                            title="مشاركة المنتج"
+                            aria-label="مشاركة المنتج"
+                          >
+                            <Share2 className="w-4 h-4" />
+                          </button>
                           <a
                             href={buildWhatsappProductLink(product)}
                             target="_blank"
@@ -772,25 +856,33 @@ export function StorefrontView({
                   </button>
                 </div>
 
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-3 gap-2">
                   <a
                     href={buildWhatsappProductLink(activeProduct)}
                     target="_blank"
                     rel="noreferrer"
-                    className="inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-medium bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 rounded-lg transition-colors"
+                    className="inline-flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 rounded-lg transition-colors"
                   >
                     <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
-                    طلب عبر واتساب
+                    واتساب
                   </a>
                   <a
                     href={buildFacebookLink()}
                     target="_blank"
                     rel="noreferrer"
-                    className="inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-medium bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 rounded-lg transition-colors"
+                    className="inline-flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 rounded-lg transition-colors"
                   >
-                    <Share2 className="w-3.5 h-3.5 text-blue-600" />
-                    مراسلة فيسبوك
+                    <ExternalLink className="w-3.5 h-3.5 text-blue-600" />
+                    فيسبوك
                   </a>
+                  <button
+                    type="button"
+                    onClick={() => openShareModal({ kind: 'product', product: activeProduct })}
+                    className="inline-flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-teal-50 dark:bg-teal-950/40 text-teal-800 dark:text-teal-200 border border-teal-200 dark:border-teal-800 hover:border-teal-600 rounded-lg transition-colors"
+                  >
+                    <Share2 className="w-3.5 h-3.5" />
+                    مشاركة
+                  </button>
                 </div>
 
                 {isAdmin && (
@@ -1088,6 +1180,139 @@ export function StorefrontView({
           </div>
         </div>
       )}
+      {/* Share Store / Product Modal */}
+      {shareTarget && (() => {
+        const info = getShareInfo(shareTarget);
+        const whatsappShareHref = `https://wa.me/?text=${encodeURIComponent(`${info.text}\n${info.url}`)}`;
+        const facebookShareHref = `https://www.facebook.com/sharer/sharer.php?u=${encodeURIComponent(
+          info.url,
+        )}&quote=${encodeURIComponent(info.text)}`;
+        const telegramShareHref = `https://t.me/share/url?url=${encodeURIComponent(
+          info.url,
+        )}&text=${encodeURIComponent(info.text)}`;
+        const xShareHref = `https://twitter.com/intent/tweet?text=${encodeURIComponent(
+          info.text,
+        )}&url=${encodeURIComponent(info.url)}`;
+
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+            <div className="bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 rounded-2xl max-w-md w-full p-6 space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-base font-bold flex items-center gap-2">
+                  <Share2 className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                  {shareTarget.kind === 'store'
+                    ? `مشاركة متجر ${storeProfile.storeName}`
+                    : `مشاركة: ${shareTarget.product.name}`}
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setShareTarget(null)}
+                  className="text-slate-400 hover:text-slate-700 dark:hover:text-white"
+                  aria-label="إغلاق"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                {info.text}
+              </p>
+
+              <div className="flex items-center gap-2 p-2.5 bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 rounded-xl">
+                <span
+                  dir="ltr"
+                  className="flex-1 text-xs font-mono text-slate-700 dark:text-slate-300 truncate select-all text-left"
+                >
+                  {info.url}
+                </span>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(info.url);
+                      setShareCopied(true);
+                      window.setTimeout(() => setShareCopied(false), 1800);
+                    } catch {
+                      // ignore clipboard block
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg shrink-0"
+                >
+                  {shareCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  {shareCopied ? 'تم النسخ' : 'نسخ الرابط'}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <a
+                  href={facebookShareHref}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center justify-center gap-2 py-2.5 px-3 text-xs font-semibold text-white bg-[#1877F2] hover:bg-[#166FE5] rounded-xl transition-colors"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  مشاركة على فيسبوك
+                </a>
+                <a
+                  href={whatsappShareHref}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center justify-center gap-2 py-2.5 px-3 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl transition-colors"
+                >
+                  <MessageCircle className="w-3.5 h-3.5" />
+                  مشاركة على واتساب
+                </a>
+                <a
+                  href={telegramShareHref}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center justify-center gap-2 py-2.5 px-3 text-xs font-medium bg-sky-50 dark:bg-sky-950/40 text-sky-800 dark:text-sky-200 border border-sky-200 dark:border-sky-800 hover:border-sky-500 rounded-xl transition-colors"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  تيليجرام
+                </a>
+                <a
+                  href={xShareHref}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center justify-center gap-2 py-2.5 px-3 text-xs font-medium bg-stone-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 hover:bg-stone-200 dark:hover:bg-slate-700 rounded-xl transition-colors"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  منصة X
+                </a>
+              </div>
+
+              {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await navigator.share({
+                        title: info.title,
+                        text: info.text,
+                        url: info.url,
+                      });
+                      setNativeShareNote('تم فتح قائمة المشاركة بنجاح.');
+                    } catch {
+                      // user dismissed native share sheet
+                    }
+                  }}
+                  className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 text-xs font-semibold bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 text-slate-900 dark:text-slate-100 rounded-xl transition-colors"
+                >
+                  <Share2 className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+                  مشاركة إلى أي تطبيق آخر على جهازك
+                </button>
+              )}
+
+              {nativeShareNote && (
+                <div className="text-center text-[11px] text-emerald-700 dark:text-emerald-400">
+                  {nativeShareNote}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

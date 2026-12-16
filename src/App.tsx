@@ -64,7 +64,7 @@ type ActiveTab =
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('store');
   const [vaultInitialTab, setVaultInitialTab] = useState<
-    'variables' | 'ai' | 'databases' | 'diagnose' | 'backup'
+    'variables' | 'reveal' | 'ai' | 'databases' | 'diagnose' | 'backup'
   >('variables');
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -157,6 +157,12 @@ export default function App() {
       // Ignore storage errors
     }
   }, [isDark]);
+
+  useEffect(() => {
+    if (!isAdmin && activeTab !== 'store') {
+      setActiveTab('store');
+    }
+  }, [isAdmin, activeTab]);
 
   const refreshProviderStatus = useCallback(async () => {
     try {
@@ -403,14 +409,7 @@ export default function App() {
 
   const handleAdminLogout = () => {
     setAdminToken(null);
-    if (
-      activeTab === 'mediaMatcher' ||
-      activeTab === 'channels' ||
-      activeTab === 'images' ||
-      activeTab === 'vault'
-    ) {
-      setActiveTab('store');
-    }
+    setActiveTab('store');
   };
 
   const handleAdminSessionInvalid = useCallback(async () => {
@@ -783,19 +782,19 @@ export default function App() {
             >
               المتجر
             </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('assistant')}
-              className={`py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-                activeTab === 'assistant'
-                  ? 'border-teal-700 text-slate-900 dark:text-slate-50'
-                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-              }`}
-            >
-              {isAdmin ? 'إدارة المتجر بالذكاء' : 'مساعد التسوق'}
-            </button>
             {isAdmin && (
               <>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('assistant')}
+                  className={`py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                    activeTab === 'assistant'
+                      ? 'border-teal-700 text-slate-900 dark:text-slate-50'
+                      : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  }`}
+                >
+                  إدارة المتجر بالذكاء
+                </button>
                 <button
                   type="button"
                   onClick={() => setActiveTab('mediaMatcher')}
@@ -836,37 +835,51 @@ export default function App() {
                     setActiveTab('vault');
                   }}
                   className={`py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-                    activeTab === 'vault'
+                    activeTab === 'vault' && vaultInitialTab !== 'reveal'
                       ? 'border-teal-700 text-slate-900 dark:text-slate-50'
                       : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                   }`}
                 >
                   المتغيرات والتوكينات
                 </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setVaultInitialTab('reveal');
+                    setActiveTab('vault');
+                  }}
+                  className={`py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                    activeTab === 'vault' && vaultInitialTab === 'reveal'
+                      ? 'border-teal-700 text-slate-900 dark:text-slate-50'
+                      : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  }`}
+                >
+                  التوكينات والأسرار
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('storage')}
+                  className={`py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                    activeTab === 'storage'
+                      ? 'border-teal-700 text-slate-900 dark:text-slate-50'
+                      : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  }`}
+                >
+                  مواقع الحفظ المجانية
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('guide')}
+                  className={`py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                    activeTab === 'guide'
+                      ? 'border-teal-700 text-slate-900 dark:text-slate-50'
+                      : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  }`}
+                >
+                  دليل المجاني
+                </button>
               </>
             )}
-            <button
-              type="button"
-              onClick={() => setActiveTab('storage')}
-              className={`py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-                activeTab === 'storage'
-                  ? 'border-teal-700 text-slate-900 dark:text-slate-50'
-                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-              }`}
-            >
-              مواقع الحفظ المجانية
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('guide')}
-              className={`py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-                activeTab === 'guide'
-                  ? 'border-teal-700 text-slate-900 dark:text-slate-50'
-                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-              }`}
-            >
-              دليل المجاني
-            </button>
           </nav>
 
           {/* Zone 3: 1 Primary Action (Admin Login / Logout) */}
@@ -921,7 +934,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'assistant' && (
+          {isAdmin && activeTab === 'assistant' && (
             <StoreAssistantView
               isAdmin={isAdmin}
               adminToken={adminToken}
@@ -967,6 +980,7 @@ export default function App() {
               whatsappWebhookConfigured={providerStatus.whatsappWebhookConfigured}
               firebaseMetrics={firebaseMetrics}
               onVaultChanged={syncEncryptedVaultBackup}
+              onAdminSessionInvalid={handleAdminSessionInvalid}
             />
           )}
 
@@ -981,7 +995,7 @@ export default function App() {
                   صفحة المتغيرات والتوكينات ومفاتيح الـ API
                 </h1>
                 <p className="text-sm text-slate-600 dark:text-slate-400">
-                  سجّل جميع المتغيرات، التوكينات، مفاتيح الذكاء وقواعد البيانات مع دعم اللصق السريع وتنزيل نسخة كاملة أو حفظها على Google Drive.
+                  سجّل جميع المتغيرات، التوكينات، مفاتيح الذكاء وقواعد البيانات وحفظها مشفرة في قاعدة البيانات، واستعرضها أو انسخها في أي وقت.
                 </p>
               </div>
               <AdminVaultPanel
@@ -1001,7 +1015,7 @@ export default function App() {
             </div>
           )}
 
-          {activeTab === 'storage' && (
+          {isAdmin && activeTab === 'storage' && (
             <FreeCloudStorageTab
               isAdmin={isAdmin}
               onOpenDriveHub={() => {
@@ -1011,7 +1025,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'guide' && (
+          {isAdmin && activeTab === 'guide' && (
             <FreeStackGuide
               groqConfigured={providerStatus.groqConfigured}
               geminiConfigured={providerStatus.geminiConfigured}

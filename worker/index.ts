@@ -12,10 +12,12 @@ import {
   type VaultAiProvider,
   type VaultCustomVariableRecord,
   type VaultDatabaseRecord,
+  type VaultDbSyncStatus,
   type VaultEnvHints,
   type VaultSecretsPayload,
   type VaultVariableCategory,
   applyBulkVaultImport,
+  buildAdminVaultRevealPayload,
   buildCustomVarAiCandidates,
   buildEgyptianCustomerReplyInstruction,
   buildEnvAiCandidates,
@@ -34,6 +36,7 @@ import {
   getMasterKeyMaterial,
   inferVisionModelsForRecord,
   isValidMetaNumericId,
+  loadEncryptedVaultFromSupabase,
   mergeDynamicEnvIntoHints,
   pickWritableSupabaseDatabases,
   resolveAllAiCandidatesOrdered,
@@ -42,6 +45,7 @@ import {
   runChannelConnectionTests,
   sanitizeCustomVarName,
   sanitizeExtraFields,
+  saveEncryptedVaultToSupabase,
   syncInquiryWithFailover,
   syncOrderWithFailover,
   syncProductWithFailover,
@@ -116,9 +120,9 @@ interface CatalogSummaryItem {
 }
 
 const ALLOWED_VOICES = new Set(['Kore', 'Puck', 'Zephyr', 'Fenrir', 'Charon']);
-const ADMIN_TOKEN_TTL_MS = 8 * 60 * 60 * 1000;
+const ADMIN_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 
-let claimedAdminCredential: { saltHex: string; hashHex: string } | null = null;
+let claimedAdminCredential: { format?: 'pbkdf2'; saltHex: string; hashHex: string } | null = null;
 let vaultSecrets: VaultSecretsPayload = {
   aiKeys: [],
   databases: [],
@@ -126,10 +130,123 @@ let vaultSecrets: VaultSecretsPayload = {
   customVariables: [],
 };
 let envSupabaseStatus: VaultDatabaseRecord | null = null;
+let dbSyncStatus: VaultDbSyncStatus = { synced: false };
+let vaultHydratedOnce = false;
 const ephemeralKeyTelemetry = new Map<
   string,
   { usageCount: number; lastStatus: AiKeyStatus; lastError?: string; lastCheckedAt: number }
 >();
+
+function serializeClaimedAdmin(): string | undefined {
+  if (!claimedAdminCredential) return undefined;
+  return JSON.stringify({
+    format: 'pbkdf2',
+    saltHex: claimedAdminCredential.saltHex,
+    hashHex: claimedAdminCredential.hashHex,
+  });
+}
+
+function restoreClaimedAdminFromJson(raw?: string) {
+  if (!raw || claimedAdminCredential) return;
+  try {
+    const parsed = JSON.parse(raw) as {
+      format?: 'pbkdf2' | 'scrypt';
+      salt?: string;
+      saltHex?: string;
+      hashHex?: string;
+    };
+    const saltHex = (parsed.saltHex || parsed.salt || '').trim();
+    const hashHex = (parsed.hashHex || '').trim();
+    if (saltHex && hashHex && parsed.format !== 'scrypt' && hashHex.length === 64) {
+      claimedAdminCredential = { format: 'pbkdf2', saltHex, hashHex };
+    }
+  } catch {
+    // ignore malformed credential json
+  }
+}
+
+function getWorkerSessionMaterial(env: Env): string {
+  const explicit = (env.SESSION_SECRET || '').trim();
+  if (explicit) return explicit;
+  const adminPass = (env.ADMIN_PASSWORD || '').trim();
+  const vaultMaster = (env.VAULT_MASTER_KEY || '').trim();
+  const supaKey = (env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const claimedHash = claimedAdminCredential?.hashHex || '';
+  return adminPass || vaultMaster || supaKey || claimedHash || 'eissa-aly-worker-session';
+}
+
+async function decryptWithCandidateSecrets(
+  encryptedBlob: string,
+  env: Env,
+): Promise<VaultSecretsPayload | null> {
+  const hints = getEnvHints(env);
+  const candidates = Array.from(
+    new Set(
+      [
+        getMasterKeyMaterial(hints, getWorkerSessionMaterial(env)),
+        (hints.VAULT_MASTER_KEY || '').trim(),
+        (hints.SESSION_SECRET || '').trim(),
+        (hints.ADMIN_PASSWORD || '').trim(),
+        (hints.SUPABASE_SERVICE_ROLE_KEY || '').trim(),
+        claimedAdminCredential?.hashHex || '',
+        getWorkerSessionMaterial(env),
+      ].filter(Boolean),
+    ),
+  );
+  for (const secret of candidates) {
+    try {
+      return await decryptVaultPayload(encryptedBlob, secret);
+    } catch {
+      // try next key material
+    }
+  }
+  return null;
+}
+
+async function persistVaultState(env: Env): Promise<VaultDbSyncStatus> {
+  const hints = getEnvHints(env);
+  const master = getMasterKeyMaterial(hints, getWorkerSessionMaterial(env));
+  const encryptedBlob = await encryptVaultPayload(vaultSecrets, master);
+  const claimedAdminJson = serializeClaimedAdmin();
+  const dbs = getAllTrackedDatabases(env);
+  if (dbs.length > 0) {
+    dbSyncStatus = await saveEncryptedVaultToSupabase(dbs, encryptedBlob, claimedAdminJson);
+  } else {
+    dbSyncStatus = { synced: false, lastError: 'لم يتم ربط قاعدة بيانات Supabase بعد.' };
+  }
+  return dbSyncStatus;
+}
+
+async function ensureVaultHydrated(env: Env, force = false): Promise<void> {
+  if (vaultHydratedOnce && !force) return;
+  vaultHydratedOnce = true;
+  const dbs = getAllTrackedDatabases(env);
+  if (dbs.length === 0) return;
+  const remote = await loadEncryptedVaultFromSupabase(dbs);
+  if (!remote) return;
+  if (remote.tableMissing) {
+    dbSyncStatus = {
+      synced: false,
+      tableMissing: true,
+      lastError:
+        'جدول store_vault_state غير موجود بعد في Supabase — نفّذ كود SQL المحدّث داخل SQL Editor لحفظ الأسرار تلقائياً.',
+    };
+    return;
+  }
+  restoreClaimedAdminFromJson(remote.claimedAdminJson);
+  if (remote.encryptedBlob) {
+    const dec = await decryptWithCandidateSecrets(remote.encryptedBlob, env);
+    if (dec) {
+      vaultSecrets = dec;
+    }
+  }
+  dbSyncStatus = {
+    synced: true,
+    dbLabel: remote.dbLabel,
+    tableMissing: false,
+    lastSyncedAt: Date.now(),
+  };
+}
 
 function getEnvHints(env: Env): VaultEnvHints {
   return mergeDynamicEnvIntoHints(
@@ -334,10 +451,12 @@ async function verifyAdminPassword(candidate: string, env: Env): Promise<boolean
 async function getHmacKey(env: Env): Promise<CryptoKey | null> {
   const rawSecret = (env.SESSION_SECRET || '').trim();
   const adminPass = (env.ADMIN_PASSWORD || '').trim();
+  const vaultMaster = (env.VAULT_MASTER_KEY || '').trim();
+  const supaKey = (env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
   const claimedHash = claimedAdminCredential?.hashHex || '';
-  if (!rawSecret && !adminPass && !claimedHash) return null;
+  if (!rawSecret && !adminPass && !vaultMaster && !supaKey && !claimedHash) return null;
   const keyMaterial = await sha256Bytes(
-    rawSecret || `eissa-aly-store-session:${adminPass || claimedHash}`,
+    rawSecret || `eissa-aly-store-session:${adminPass || vaultMaster || supaKey || claimedHash}`,
   );
   return crypto.subtle.importKey(
     'raw',
@@ -363,7 +482,7 @@ async function issueAdminToken(env: Env): Promise<string> {
 }
 
 async function verifyAdminToken(token: string, env: Env): Promise<boolean> {
-  if (!token) return false;
+  if (!token || isAdminSetupRequired(env)) return false;
   const parts = token.split('.');
   if (parts.length !== 2) return false;
   const [payload, sig] = parts;
@@ -392,10 +511,7 @@ async function requireAdmin(request: Request, env: Env): Promise<Response | null
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   const ok = await verifyAdminToken(token, env);
   if (!ok) {
-    return json(
-      { error: 'هذه الصلاحية متاحة للأدمن فقط. يرجى تسجيل دخول الأدمن.' },
-      401,
-    );
+    return json({ error: 'يرجى تسجيل دخول الأدمن أولاً.' }, 401);
   }
   return null;
 }
@@ -833,10 +949,16 @@ function buildVaultPublicState(env: Env) {
     metaChannels: toPublicMetaChannelsView(vaultSecrets.metaChannels, hints),
     customVariables: (vaultSecrets.customVariables || []).map(toPublicCustomVariableView),
     systemVariables: buildSystemEnvVariablesView(vaultSecrets, hints),
+    dbSyncStatus,
   };
 }
 
 async function handleApi(request: Request, env: Env, url: URL): Promise<Response> {
+  try {
+    await ensureVaultHydrated(env, false);
+  } catch {
+    // non-fatal hydration error
+  }
   const pathname = url.pathname;
   const method = request.method.toUpperCase();
   const hints = getEnvHints(env);
@@ -917,7 +1039,8 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     const saltBytes = crypto.getRandomValues(new Uint8Array(16));
     const saltHex = bytesToHex(saltBytes);
     const hashHex = await pbkdf2HashHex(password, saltHex);
-    claimedAdminCredential = { saltHex, hashHex };
+    claimedAdminCredential = { format: 'pbkdf2', saltHex, hashHex };
+    await persistVaultState(env).catch(() => {});
     return json({ token: await issueAdminToken(env) }, 200, { 'Cache-Control': 'no-store' });
   }
 
@@ -947,17 +1070,44 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
   if (pathname === '/api/admin/vault' && method === 'GET') {
     const unauthorized = await requireAdmin(request, env);
     if (unauthorized) return unauthorized;
-    return json(buildVaultPublicState(env));
+    return json(buildVaultPublicState(env), 200, { 'Cache-Control': 'no-store' });
+  }
+
+  if (pathname === '/api/admin/vault/reveal' && method === 'GET') {
+    const unauthorized = await requireAdmin(request, env);
+    if (unauthorized) return unauthorized;
+    await ensureVaultHydrated(env, false);
+    return json(
+      buildAdminVaultRevealPayload(
+        vaultSecrets,
+        hints,
+        getAllTrackedDatabases(env),
+        dbSyncStatus,
+      ),
+      200,
+      { 'Cache-Control': 'no-store' },
+    );
+  }
+
+  if (pathname === '/api/admin/vault/sync-db' && method === 'POST') {
+    const unauthorized = await requireAdmin(request, env);
+    if (unauthorized) return unauthorized;
+    const status = await persistVaultState(env);
+    return json(
+      {
+        ...buildVaultPublicState(env),
+        dbSyncStatus: status,
+      },
+      200,
+      { 'Cache-Control': 'no-store' },
+    );
   }
 
   if (pathname === '/api/admin/vault/export-encrypted' && method === 'GET') {
     const unauthorized = await requireAdmin(request, env);
     if (unauthorized) return unauthorized;
     try {
-      const master = getMasterKeyMaterial(
-        hints,
-        (env.ADMIN_PASSWORD || claimedAdminCredential?.hashHex || '').trim(),
-      );
+      const master = getMasterKeyMaterial(hints, getWorkerSessionMaterial(env));
       const encryptedBlob = await encryptVaultPayload(vaultSecrets, master);
       return json({ encryptedBlob });
     } catch (err) {
@@ -978,11 +1128,18 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       if (!encryptedBlob || typeof encryptedBlob !== 'string') {
         return json({ error: 'الخزنة المشفرة غير صالحة.' }, 400);
       }
-      const master = getMasterKeyMaterial(
-        hints,
-        (env.ADMIN_PASSWORD || claimedAdminCredential?.hashHex || '').trim(),
-      );
-      vaultSecrets = await decryptVaultPayload(encryptedBlob, master);
+      const decrypted = await decryptWithCandidateSecrets(encryptedBlob, env);
+      if (!decrypted) {
+        return json(
+          {
+            error:
+              'تعذر فك تشفير الخزنة المحفوظة. تأكد من ثبات VAULT_MASTER_KEY أو أضف المفاتيح من جديد.',
+          },
+          400,
+        );
+      }
+      vaultSecrets = decrypted;
+      await persistVaultState(env).catch(() => {});
       return json(buildVaultPublicState(env));
     } catch {
       return json(
@@ -1029,15 +1186,15 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       const { password } = (await request.json().catch(() => ({}))) as { password?: string };
       if (typeof password !== 'string' || !password || !(await verifyAdminPassword(password, env))) {
         return json(
-          { error: 'يرجى إدخال كلمة مرور الأدمن الصحيحة لتأكيد تنزيل ملف التوكينات الكامل.' },
-          401,
+          {
+            code: 'WRONG_UNLOCK_PASSWORD',
+            error: 'يرجى إدخال كلمة مرور الأدمن الصحيحة لتأكيد تنزيل ملف التوكينات الكامل.',
+          },
+          403,
         );
       }
       const bundle = buildVaultFullExportBundle(vaultSecrets, hints);
-      const master = getMasterKeyMaterial(
-        hints,
-        (env.ADMIN_PASSWORD || claimedAdminCredential?.hashHex || '').trim(),
-      );
+      const master = getMasterKeyMaterial(hints, getWorkerSessionMaterial(env));
       const encryptedBlob = await encryptVaultPayload(vaultSecrets, master);
       return new Response(JSON.stringify({ ...bundle, encryptedBlob }), {
         status: 200,
@@ -1067,6 +1224,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
         return json({ error: 'لم يتم العثور على مفاتيح أو متغيرات صالحة للاستيراد.' }, 400);
       }
       vaultSecrets = result.nextVault;
+      await persistVaultState(env).catch(() => {});
       return json({
         ...buildVaultPublicState(env),
         importedCount: result.importedCount,
@@ -1134,6 +1292,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       record.lastCheckedAt = Date.now();
 
       vaultSecrets.aiKeys = [...vaultSecrets.aiKeys, record];
+      await persistVaultState(env).catch(() => {});
       return json({
         ...buildVaultPublicState(env),
         addedId: record.id,
@@ -1331,6 +1490,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
           vaultSecrets.replacedEnvIds = Array.from(replaced);
         }
 
+        await persistVaultState(env).catch(() => {});
         return json({ ...buildVaultPublicState(env), ...(testResult ? { testResult } : {}) });
       } catch (err) {
         return json(
@@ -1342,6 +1502,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
 
     if (!isTest && method === 'DELETE') {
       vaultSecrets.aiKeys = vaultSecrets.aiKeys.filter((k) => k.id !== keyId);
+      await persistVaultState(env).catch(() => {});
       return json(buildVaultPublicState(env));
     }
   }
@@ -1388,6 +1549,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
 
       const checkedDb = await checkSupabaseDatabase(initialDb);
       vaultSecrets.databases = [...vaultSecrets.databases, checkedDb];
+      await persistVaultState(env).catch(() => {});
       return json({
         ...buildVaultPublicState(env),
         addedId: checkedDb.id,
@@ -1478,6 +1640,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
           vaultSecrets.replacedEnvIds = Array.from(replaced);
         }
 
+        await persistVaultState(env).catch(() => {});
         return json(buildVaultPublicState(env));
       } catch (err) {
         return json(
@@ -1489,6 +1652,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
 
     if (!isCheck && method === 'DELETE') {
       vaultSecrets.databases = vaultSecrets.databases.filter((d) => d.id !== dbId);
+      await persistVaultState(env).catch(() => {});
       return json(buildVaultPublicState(env));
     }
   }
@@ -1650,6 +1814,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     };
 
     vaultSecrets.customVariables = [rec, ...(vaultSecrets.customVariables || [])];
+    await persistVaultState(env).catch(() => {});
     return json({ ...buildVaultPublicState(env), addedId: rec.id });
   }
 
@@ -1717,6 +1882,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       };
 
       vaultSecrets.customVariables = list.map((v, i) => (i === idx ? updated : v));
+      await persistVaultState(env).catch(() => {});
       return json(buildVaultPublicState(env));
     }
 
@@ -1724,6 +1890,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       vaultSecrets.customVariables = (vaultSecrets.customVariables || []).filter(
         (v) => v.id !== varId,
       );
+      await persistVaultState(env).catch(() => {});
       return json(buildVaultPublicState(env));
     }
   }
@@ -1772,6 +1939,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     }
 
     vaultSecrets.metaChannels = current;
+    await persistVaultState(env).catch(() => {});
     return json(toPublicMetaChannelsView(vaultSecrets.metaChannels, hints));
   }
 

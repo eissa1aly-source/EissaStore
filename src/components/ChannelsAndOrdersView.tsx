@@ -65,6 +65,7 @@ interface ChannelsAndOrdersViewProps {
     recordCount: number;
   };
   onVaultChanged: () => Promise<void> | void;
+  onAdminSessionInvalid?: () => void;
 }
 
 type ReplyTone = 'egyptian_warm' | 'egyptian_fast' | 'formal_warm';
@@ -176,6 +177,7 @@ export function ChannelsAndOrdersView({
   whatsappWebhookConfigured,
   firebaseMetrics,
   onVaultChanged,
+  onAdminSessionInvalid,
 }: ChannelsAndOrdersViewProps) {
   const [subTab, setSubTab] = useState<'replies' | 'channels' | 'orders' | 'vault'>('replies');
 
@@ -259,6 +261,10 @@ export function ChannelsAndOrdersView({
       const res = await fetch('/api/admin/vault/meta-channels', {
         headers: { Authorization: `Bearer ${adminToken}` },
       });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
       if (res.ok) {
         const data = (await res.json()) as PublicMetaChannelsView;
         setMetaTokensView(data);
@@ -268,7 +274,7 @@ export function ChannelsAndOrdersView({
     } catch {
       // ignore initial check errors
     }
-  }, [adminToken]);
+  }, [adminToken, onAdminSessionInvalid]);
 
   useEffect(() => {
     if (subTab === 'channels') {
@@ -296,6 +302,10 @@ export function ChannelsAndOrdersView({
           facebookPageId: fbPageIdInput.trim() || undefined,
         }),
       });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
       const data = (await res.json()) as PublicMetaChannelsView & { error?: string };
       if (!res.ok) throw new Error(data.error || 'تعذر حفظ توكينات Meta.');
       setMetaTokensView(data);
@@ -334,6 +344,10 @@ export function ChannelsAndOrdersView({
           messengerHandle,
         }),
       });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
       const data = (await res.json()) as ChannelConnectionCheckResult & { error?: string };
       if (!res.ok) throw new Error(data.error || 'تعذر تشغيل فحص القنوات.');
       setChannelTestResult(data);
@@ -363,6 +377,10 @@ export function ChannelsAndOrdersView({
           storeName: storeProfile.storeName,
         }),
       });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
       const data = (await res.json()) as {
         sentViaCloudApi?: boolean;
         fallbackLink?: string;
@@ -415,6 +433,10 @@ export function ChannelsAndOrdersView({
           })),
         }),
       });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
       const data = await safeParseJsonResponse<{
         reply?: string;
         providerUsed?: string;
@@ -1510,6 +1532,7 @@ export function ChannelsAndOrdersView({
           adminToken={adminToken}
           firebaseMetrics={firebaseMetrics}
           onVaultChanged={onVaultChanged}
+          onAdminSessionInvalid={onAdminSessionInvalid}
           googleUser={googleUser}
           onConnectGoogleDrive={onConnectGoogleDrive}
           products={products}

@@ -12,12 +12,15 @@ import {
   Copy,
   Database,
   Download,
+  Eye,
+  EyeOff,
   HardDrive,
   KeyRound,
   Layers,
   Pencil,
   Plus,
   RefreshCw,
+  Search,
   SearchCheck,
   ShieldCheck,
   Sparkles,
@@ -130,6 +133,60 @@ export interface PublicDatabaseView {
   source: 'env' | 'vault';
 }
 
+export interface VaultDbSyncStatus {
+  synced: boolean;
+  dbLabel?: string;
+  tableMissing?: boolean;
+  lastSyncedAt?: number;
+  lastError?: string;
+}
+
+export interface AdminRevealPayload {
+  revealedAt: string;
+  dbSyncStatus?: VaultDbSyncStatus;
+  aiKeys: Array<{
+    id: string;
+    label: string;
+    provider: VaultAiProvider;
+    model?: string;
+    baseUrl?: string;
+    apiKey: string;
+    source: 'vault' | 'env';
+    lastStatus: AiKeyStatus;
+    extraFields: Array<{ id: string; key: string; value: string; isSecret: boolean }>;
+  }>;
+  databases: Array<{
+    id: string;
+    label: string;
+    projectUrl: string;
+    apiKey: string;
+    source: 'vault' | 'env';
+    status: DbHealthStatus;
+  }>;
+  customVariables: Array<{
+    id: string;
+    name: string;
+    label: string;
+    category: VaultVariableCategory;
+    value: string;
+    notes?: string;
+    isSecret: boolean;
+    extraFields: Array<{ id: string; key: string; value: string; isSecret: boolean }>;
+  }>;
+  metaChannels: Array<{
+    key: string;
+    label: string;
+    value: string;
+    source: 'vault' | 'env';
+  }>;
+  hostEnvSecrets: Array<{
+    key: string;
+    label: string;
+    category: 'ai' | 'database' | 'channel' | 'security' | 'other';
+    value: string;
+  }>;
+}
+
 interface VaultStateResponse {
   aiKeys: PublicAiKeyView[];
   databases: PublicDatabaseView[];
@@ -138,6 +195,7 @@ interface VaultStateResponse {
   metaChannels?: PublicMetaChannelsView;
   customVariables?: PublicCustomVariableView[];
   systemVariables?: SystemEnvVariableView[];
+  dbSyncStatus?: VaultDbSyncStatus;
   error?: string;
 }
 
@@ -149,7 +207,7 @@ interface AdminVaultPanelProps {
     recordCount: number;
   };
   onVaultChanged: () => Promise<void> | void;
-  initialSectionTab?: 'variables' | 'ai' | 'databases' | 'diagnose' | 'backup';
+  initialSectionTab?: 'variables' | 'reveal' | 'ai' | 'databases' | 'diagnose' | 'backup';
   googleUser?: User | null;
   onConnectGoogleDrive?: () => Promise<string | null>;
   products?: ProductItem[];
@@ -332,6 +390,14 @@ create table if not exists public.store_inquiries (
   created_at timestamptz not null default now()
 );
 
+-- جدول خزنة الأسرار والتوكينات المشفرة بـ AES-256-GCM (للأدمن فقط)
+create table if not exists public.store_vault_state (
+  id text primary key,
+  encrypted_blob text not null default '',
+  claimed_admin_json text not null default '',
+  updated_at timestamptz not null default now()
+);
+
 -- دالة لحساب حجم قاعدة البيانات الفعلي بدقة بالبايت
 create or replace function public.get_store_db_size()
 returns bigint
@@ -346,6 +412,7 @@ grant usage on schema public to anon, authenticated, service_role;
 grant all privileges on table public.store_products to service_role;
 grant all privileges on table public.store_orders to service_role;
 grant all privileges on table public.store_inquiries to service_role;
+grant all privileges on table public.store_vault_state to service_role;
 grant select on table public.store_products to anon, authenticated;
 grant execute on function public.get_store_db_size() to service_role;
 alter default privileges in schema public grant all on tables to service_role;
@@ -406,12 +473,21 @@ export function AdminVaultPanel({
   const [systemVariables, setSystemVariables] = useState<SystemEnvVariableView[]>([]);
   const [metaChannels, setMetaChannels] = useState<PublicMetaChannelsView | null>(null);
   const [activeWriteTargetId, setActiveWriteTargetId] = useState<string | null>(null);
+  const [dbSyncStatus, setDbSyncStatus] = useState<VaultDbSyncStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [sectionTab, setSectionTab] = useState<
-    'variables' | 'ai' | 'databases' | 'diagnose' | 'backup'
+    'variables' | 'reveal' | 'ai' | 'databases' | 'diagnose' | 'backup'
   >(initialSectionTab);
+
+  // Reveal Secrets Page State (Admin Only)
+  const [revealData, setRevealData] = useState<AdminRevealPayload | null>(null);
+  const [revealLoading, setRevealLoading] = useState(false);
+  const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
+  const [revealAll, setRevealAll] = useState(false);
+  const [revealSearch, setRevealSearch] = useState('');
+  const [copiedRevealId, setCopiedRevealId] = useState<string | null>(null);
 
   // Smart Multi-line .env Paste Importer
   const [bulkEnvOpen, setBulkEnvOpen] = useState(false);
@@ -583,7 +659,7 @@ export function AdminVaultPanel({
     };
     if (res.status === 401) {
       onAdminSessionInvalid?.();
-      throw new Error(data.error || 'انتهت جلسة الأدمن. يرجى تسجيل الدخول مرة أخرى.');
+      throw new Error('SESSION_REAUTH');
     }
     if (!res.ok || !data.envText) {
       throw new Error(data.error || 'تعذر تجهيز ملف المتغيرات من الخادم.');
@@ -610,6 +686,7 @@ export function AdminVaultPanel({
             : 'تم تنزيل ملف (.env). لا توجد مفاتيح مضافة في الخزنة بعد — أضف مفاتيحك أو الصقها أدناه ليتم تنزيلها بقيمها الكاملة (الأسرار المضبوطة في الاستضافة تبقى محمية على الخادم).',
       });
     } catch (err) {
+      if (err instanceof Error && err.message === 'SESSION_REAUTH') return;
       setFeedback({
         type: 'err',
         text: err instanceof Error ? err.message : 'فشل تنزيل ملف المتغيرات.',
@@ -636,6 +713,7 @@ export function AdminVaultPanel({
             : 'تم نسخ ملف المتغيرات إلى الحافظة.',
       });
     } catch (err) {
+      if (err instanceof Error && err.message === 'SESSION_REAUTH') return;
       setFeedback({
         type: 'err',
         text: err instanceof Error ? err.message : 'تعذر نسخ المتغيرات إلى الحافظة.',
@@ -664,6 +742,9 @@ export function AdminVaultPanel({
       setWaPhoneIdEdit((p) => p || data.metaChannels?.whatsappPhoneNumberId || '');
       setFbPageIdEdit((p) => p || data.metaChannels?.facebookPageId || '');
     }
+    if (data.dbSyncStatus) {
+      setDbSyncStatus(data.dbSyncStatus);
+    }
     setActiveWriteTargetId(data.activeWriteTargetId || null);
   }, []);
 
@@ -672,15 +753,17 @@ export function AdminVaultPanel({
     setLoading(true);
     try {
       const res = await fetch('/api/admin/vault', {
+        cache: 'no-store',
         headers: { Authorization: `Bearer ${adminToken}` },
       });
-      const data = (await res.json()) as VaultStateResponse;
       if (res.status === 401) {
         onAdminSessionInvalid?.();
-        throw new Error(data.error || 'انتهت جلسة الأدمن. يرجى تسجيل الدخول مرة أخرى.');
+        return;
       }
+      const data = (await res.json()) as VaultStateResponse;
       if (!res.ok) throw new Error(data.error || 'تعذر تحميل إعدادات الخزنة.');
       applyState(data);
+      setFeedback((prev) => (prev?.type === 'err' ? null : prev));
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -691,9 +774,87 @@ export function AdminVaultPanel({
     }
   }, [adminToken, applyState, onAdminSessionInvalid]);
 
+  const fetchRevealSecrets = useCallback(async () => {
+    if (!adminToken) return;
+    setRevealLoading(true);
+    try {
+      const res = await fetch('/api/admin/vault/reveal', {
+        cache: 'no-store',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
+      const data = (await res.json()) as AdminRevealPayload & { error?: string };
+      if (!res.ok) throw new Error(data.error || 'تعذر قراءة التوكينات والأسرار.');
+      setRevealData(data);
+      if (data.dbSyncStatus) setDbSyncStatus(data.dbSyncStatus);
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'تعذر قراءة التوكينات والأسرار.',
+      });
+    } finally {
+      setRevealLoading(false);
+    }
+  }, [adminToken, onAdminSessionInvalid]);
+
+  const handleSyncVaultToDb = async () => {
+    if (!adminToken || busyAction) return;
+    setBusyAction('sync-db');
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/admin/vault/sync-db', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: authHeaders(),
+      });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
+      const data = (await res.json()) as VaultStateResponse;
+      if (!res.ok) throw new Error(data.error || 'تعذر مزامنة الخزنة مع قاعدة البيانات.');
+      applyState(data);
+      const st = data.dbSyncStatus;
+      if (st?.synced) {
+        setFeedback({
+          type: 'ok',
+          text: `تم حفظ وتشفير كافة التوكينات والأسرار داخل قاعدة البيانات (${st.dbLabel || 'Supabase'}) بنجاح.`,
+        });
+      } else if (st?.tableMissing) {
+        setSectionTab('databases');
+        setSqlOpen(true);
+        setFeedback({
+          type: 'err',
+          text: st.lastError || 'يرجى تشغيل كود SQL المحدّث في Supabase لإنشاء جدول store_vault_state.',
+        });
+      } else {
+        setFeedback({
+          type: 'err',
+          text: st?.lastError || 'أضف قاعدة بيانات Supabase أولاً ليتم حفظ الأسرار بداخلها.',
+        });
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'تعذر مزامنة الخزنة مع القاعدة.',
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   useEffect(() => {
     fetchVaultState();
   }, [fetchVaultState]);
+
+  useEffect(() => {
+    if (sectionTab === 'reveal') {
+      fetchRevealSecrets();
+    }
+  }, [sectionTab, fetchRevealSecrets]);
 
   const serializeExtraFieldsForApi = (list: EditableExtraField[]) =>
     list
@@ -724,6 +885,10 @@ export function AdminVaultPanel({
           extraFields: serializeExtraFieldsForApi(varExtraFields),
         }),
       });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
       const data = (await res.json()) as VaultStateResponse;
       if (!res.ok) throw new Error(data.error || 'تعذر حفظ المتغير أو التوكين.');
       applyState(data);
@@ -788,6 +953,10 @@ export function AdminVaultPanel({
           extraFields: serializeExtraFieldsForApi(editVarExtraFields),
         }),
       });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
       const data = (await res.json()) as VaultStateResponse;
       if (!res.ok) throw new Error(data.error || 'تعذر تعديل المتغير.');
       applyState(data);
@@ -814,6 +983,10 @@ export function AdminVaultPanel({
         method: 'DELETE',
         headers: authHeaders(),
       });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
       const data = (await res.json()) as VaultStateResponse;
       if (!res.ok) throw new Error(data.error || 'تعذر حذف المتغير.');
       applyState(data);
@@ -846,6 +1019,10 @@ export function AdminVaultPanel({
           facebookPageId: fbPageIdEdit.trim() || undefined,
         }),
       });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
       const data = (await res.json()) as PublicMetaChannelsView & { error?: string };
       if (!res.ok) throw new Error(data.error || 'تعذر حفظ توكينات Meta.');
       setMetaChannels(data);
@@ -903,6 +1080,10 @@ export function AdminVaultPanel({
         headers: authHeaders(),
         body: JSON.stringify({ entries }),
       });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
       const data = (await res.json()) as VaultStateResponse & {
         importedCount?: number;
         summary?: string[];
@@ -945,6 +1126,10 @@ export function AdminVaultPanel({
           extraFields: serializeExtraFieldsForApi(keyExtraFields),
         }),
       });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
       const data = (await res.json()) as VaultStateResponse & {
         testResult?: { ok: boolean; status: AiKeyStatus; error?: string };
       };
@@ -983,17 +1168,18 @@ export function AdminVaultPanel({
         cache: 'no-store',
         headers: authHeaders(),
       });
-      const data = (await res.json()) as VaultStateResponse & {
-        summary?: { total: number; working: number; failed: number };
-      };
       if (res.status === 401) {
         onAdminSessionInvalid?.();
-        throw new Error(data.error || 'انتهت جلسة الأدمن. يرجى تسجيل الدخول مرة أخرى.');
+        return;
       }
+      const data = (await res.json()) as VaultStateResponse & {
+        scanSummary?: { total: number; working: number; failed: number };
+        summary?: { total: number; working: number; failed: number };
+      };
       if (!res.ok) throw new Error(data.error || 'تعذر فحص جميع المفاتيح.');
       applyState(data);
       await onVaultChanged();
-      const s = data.summary || { total: 0, working: 0, failed: 0 };
+      const s = data.scanSummary || data.summary || { total: 0, working: 0, failed: 0 };
       setFeedback({
         type: s.working > 0 ? 'ok' : 'err',
         text:
@@ -1024,6 +1210,10 @@ export function AdminVaultPanel({
         method: 'POST',
         headers: authHeaders(),
       });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
       const data = (await res.json()) as VaultStateResponse & {
         testResult?: { ok: boolean; error?: string };
       };
@@ -1052,6 +1242,10 @@ export function AdminVaultPanel({
         headers: authHeaders(),
         body: JSON.stringify({ enabled: !key.enabled }),
       });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
       const data = (await res.json()) as VaultStateResponse;
       if (!res.ok) throw new Error(data.error || 'تعذر تحديث المفتاح.');
       applyState(data);
@@ -1072,6 +1266,10 @@ export function AdminVaultPanel({
         method: 'DELETE',
         headers: authHeaders(),
       });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
       const data = (await res.json()) as VaultStateResponse;
       if (!res.ok) throw new Error(data.error || 'تعذر حذف المفتاح.');
       applyState(data);
@@ -1102,6 +1300,10 @@ export function AdminVaultPanel({
           autoFailover: dbAutoFailover,
         }),
       });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
       const data = (await res.json()) as VaultStateResponse;
       if (!res.ok) throw new Error(data.error || 'تعذر ربط قاعدة بيانات Supabase.');
       applyState(data);
@@ -1133,6 +1335,10 @@ export function AdminVaultPanel({
         method: 'POST',
         headers: authHeaders(),
       });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
       const data = (await res.json()) as VaultStateResponse;
       if (!res.ok) throw new Error(data.error || 'تعذر فحص قاعدة البيانات.');
       applyState(data);
@@ -1158,6 +1364,10 @@ export function AdminVaultPanel({
         headers: authHeaders(),
         body: JSON.stringify({ priority: nextPriority }),
       });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
       const data = (await res.json()) as VaultStateResponse;
       if (!res.ok) throw new Error(data.error || 'تعذر تغيير الأولوية.');
       applyState(data);
@@ -1178,6 +1388,10 @@ export function AdminVaultPanel({
         method: 'DELETE',
         headers: authHeaders(),
       });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
       const data = (await res.json()) as VaultStateResponse;
       if (!res.ok) throw new Error(data.error || 'تعذر حذف قاعدة البيانات.');
       applyState(data);
@@ -1222,6 +1436,10 @@ export function AdminVaultPanel({
           autoFailover: editDbAutoFailover,
         }),
       });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
       const data = (await res.json()) as VaultStateResponse;
       if (!res.ok) throw new Error(data.error || 'تعذر حفظ تعديلات قاعدة البيانات.');
       applyState(data);
@@ -1282,6 +1500,10 @@ export function AdminVaultPanel({
           extraFields: serializeExtraFieldsForApi(editKeyExtraFields),
         }),
       });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
       const data = (await res.json()) as VaultStateResponse & {
         testResult?: { ok: boolean; error?: string };
       };
@@ -1344,6 +1566,10 @@ export function AdminVaultPanel({
           taskPrompt: nextTask,
         }),
       });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
       const data = (await res.json()) as AiDiagnoseResult & { error?: string };
       if (!res.ok) throw new Error(data.error || 'تعذر تشغيل المصلح الذكي.');
       setDiagResult(data);
@@ -1357,6 +1583,26 @@ export function AdminVaultPanel({
     }
   };
 
+  const isItemRevealed = (id: string) => Boolean(revealAll || revealedIds[id]);
+  const toggleRevealItem = (id: string) =>
+    setRevealedIds((prev) => ({ ...prev, [id]: !isItemRevealed(id) }));
+
+  const copySecretText = async (id: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedRevealId(id);
+      window.setTimeout(() => setCopiedRevealId((p) => (p === id ? null : p)), 1600);
+    } catch {
+      // clipboard blocked
+    }
+  };
+
+  const maskValuePreview = (val: string) => {
+    if (!val) return '—';
+    if (val.length <= 8) return '••••••••';
+    return `${val.slice(0, 4)}••••••••${val.slice(-4)}`;
+  };
+
   const firebaseQuotaMb = 1024;
   const firebaseUsedMb = Number((firebaseMetrics.usedBytes / (1024 * 1024)).toFixed(3));
   const firebasePercent = Math.min(100, Number(((firebaseUsedMb / firebaseQuotaMb) * 100).toFixed(2)));
@@ -1364,32 +1610,75 @@ export function AdminVaultPanel({
 
   return (
     <div className="space-y-6">
-      {/* Security Assurance Card */}
+      {/* Security Assurance Card + DB Vault Sync Status */}
       <div className="bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 rounded-2xl p-5 flex flex-wrap items-start justify-between gap-4">
         <div className="flex items-start gap-3 max-w-3xl">
           <div className="p-2.5 rounded-xl bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 text-teal-700 dark:text-teal-400 shrink-0">
             <ShieldCheck className="w-5 h-5" />
           </div>
-          <div className="space-y-1">
+          <div className="space-y-2">
             <h2 className="text-base font-bold text-slate-900 dark:text-slate-50">
               خزنة المفاتيح وقواعد البيانات المحمية بتشفير AES-256-GCM
             </h2>
             <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-              تُحفظ جميع مفاتيح الذكاء الاصطناعي وتوكينات Supabase على الخادم بعد تشفيرها وإخفاء قيمتها
-              الأصلية (Masked Preview فقط) ولا تعود أبداً للمتصفح أو لتخزين المتصفح المحلي، مع
-              التحقق الصارم من روابط HTTPS ومنع أي وصول غير مصرح به.
+              تُحفظ جميع التوكينات ومفاتيح الـ AI وأسرار القنوات مشفرةً بتشفير AES-256-GCM داخل قاعدة
+              البيانات السحابية، ويمكنك استعراض قيمها أو نسخها من صفحة «كشف التوكينات والأسرار» بصلاحية الأدمن.
             </p>
+            <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px]">
+              {dbSyncStatus?.synced ? (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 font-medium">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  التوكينات والأسرار محفوظة تلقائياً في القاعدة ({dbSyncStatus.dbLabel || 'Supabase'})
+                </span>
+              ) : dbSyncStatus?.tableMissing ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSectionTab('databases');
+                    setSqlOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800 font-medium hover:border-amber-500"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  يلزم تشغيل كود SQL المحدّث لجدول store_vault_state — اضغط لفتح الكود
+                </button>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-stone-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-stone-200 dark:border-slate-700">
+                  <Database className="w-3.5 h-3.5" />
+                  {dbSyncStatus?.lastError || 'أضف قاعدة Supabase لتفعيل المزامنة السحابية التلقائية للأسرار'}
+                </span>
+              )}
+              {googleUser && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-teal-50 dark:bg-teal-950/30 text-teal-800 dark:text-teal-300 border border-teal-200 dark:border-teal-800">
+                  Firebase Firestore متصل للمزامنة السحابية
+                </span>
+              )}
+            </div>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={fetchVaultState}
-          disabled={loading}
-          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 rounded-lg transition-colors whitespace-nowrap"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          تحديث الحالة
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleSyncVaultToDb}
+            disabled={busyAction === 'sync-db'}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
+          >
+            <Database className="w-3.5 h-3.5" />
+            {busyAction === 'sync-db' ? 'جاري الحفظ...' : 'حفظ الأسرار في القاعدة الآن'}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              fetchVaultState();
+              if (sectionTab === 'reveal') fetchRevealSecrets();
+            }}
+            disabled={loading || revealLoading}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 rounded-lg transition-colors whitespace-nowrap"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading || revealLoading ? 'animate-spin' : ''}`} />
+            تحديث الحالة
+          </button>
+        </div>
       </div>
 
       {feedback && (
@@ -1414,6 +1703,7 @@ export function AdminVaultPanel({
         {(
           [
             { id: 'variables', label: `كل المتغيرات والتوكينات (${customVariables.length})` },
+            { id: 'reveal', label: 'كشف التوكينات والأسرار' },
             { id: 'ai', label: `مفاتيح الـ AI (${aiKeys.length})` },
             { id: 'databases', label: `قواعد البيانات (${databases.length + 1})` },
             { id: 'diagnose', label: 'مصلح الأخطاء الذكي' },
@@ -1434,6 +1724,278 @@ export function AdminVaultPanel({
           </button>
         ))}
       </div>
+
+      {/* SECTION: Admin Secrets & API Tokens Reveal Page */}
+      {sectionTab === 'reveal' && (
+        <section className="space-y-5">
+          <div className="bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-1">
+              <h3 className="text-base font-bold flex items-center gap-2 text-slate-900 dark:text-slate-50">
+                <Eye className="w-5 h-5 text-teal-700 dark:text-teal-400" />
+                صفحة كشف وعرض التوكينات والأسرار (للأدمن فقط)
+              </h3>
+              <p className="text-xs text-slate-500">
+                استعرض وانسخ جميع التوكينات ومفاتيح الـ API وأسرار الاستضافة وقواعد البيانات المحفوظة لديك.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={revealSearch}
+                  onChange={(e) => setRevealSearch(e.target.value)}
+                  placeholder="بحث باسم المفتاح أو الخدمة..."
+                  className="pr-8 pl-3 py-1.5 text-xs bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 rounded-lg"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => setRevealAll((p) => !p)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-700 hover:border-amber-500 rounded-lg"
+              >
+                {revealAll ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                {revealAll ? 'إخفاء كل القيم' : 'إظهار كل القيم'}
+              </button>
+              <button
+                type="button"
+                onClick={fetchRevealSecrets}
+                disabled={revealLoading}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 rounded-lg"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${revealLoading ? 'animate-spin' : ''}`} />
+                تحديث
+              </button>
+            </div>
+          </div>
+
+          {revealLoading && !revealData ? (
+            <div className="bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 rounded-2xl p-8 text-center text-xs text-slate-500">
+              جاري فك تشفير وقراءة التوكينات والأسرار بصلاحية الأدمن...
+            </div>
+          ) : (
+            (() => {
+              const q = revealSearch.trim().toLowerCase();
+              const matchesQuery = (...fields: Array<string | undefined>) =>
+                !q || fields.some((f) => (f || '').toLowerCase().includes(q));
+
+              const aiList = (revealData?.aiKeys || []).filter((k) =>
+                matchesQuery(k.label, k.provider, k.model, k.baseUrl),
+              );
+              const dbList = (revealData?.databases || []).filter((d) =>
+                matchesQuery(d.label, d.projectUrl),
+              );
+              const varList = (revealData?.customVariables || []).filter((v) =>
+                matchesQuery(v.name, v.label, v.category, v.notes),
+              );
+              const metaList = (revealData?.metaChannels || []).filter((m) =>
+                matchesQuery(m.key, m.label),
+              );
+              const envList = (revealData?.hostEnvSecrets || []).filter((e) =>
+                matchesQuery(e.key, e.label, e.category),
+              );
+
+              const renderSecretRow = (
+                rowId: string,
+                title: string,
+                subtitle: string,
+                secretVal: string,
+                badge?: string,
+              ) => {
+                const shown = isItemRevealed(rowId);
+                return (
+                  <div
+                    key={rowId}
+                    className="p-3.5 rounded-xl bg-stone-50 dark:bg-slate-900 border border-stone-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0 space-y-1 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span dir="ltr" className="text-xs font-mono font-bold text-slate-900 dark:text-slate-100">
+                          {title}
+                        </span>
+                        {badge && (
+                          <span className="text-[10px] px-2 py-0.5 rounded bg-white dark:bg-slate-950 border border-stone-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
+                            {badge}
+                          </span>
+                        )}
+                      </div>
+                      {subtitle && <div className="text-[11px] text-slate-500">{subtitle}</div>}
+                      <div
+                        dir="ltr"
+                        className="text-xs font-mono text-teal-800 dark:text-teal-300 bg-white dark:bg-slate-950 border border-stone-200 dark:border-slate-800 rounded-lg px-2.5 py-1.5 break-all select-all text-left"
+                      >
+                        {shown ? secretVal : maskValuePreview(secretVal)}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => toggleRevealItem(rowId)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium bg-white dark:bg-slate-800 border border-stone-200 dark:border-slate-700 hover:border-teal-600 rounded-lg"
+                      >
+                        {shown ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        {shown ? 'إخفاء' : 'إظهار'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => copySecretText(rowId, secretVal)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg"
+                      >
+                        {copiedRevealId === rowId ? (
+                          <Check className="w-3.5 h-3.5" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        {copiedRevealId === rowId ? 'تم النسخ' : 'نسخ'}
+                      </button>
+                    </div>
+                  </div>
+                );
+              };
+
+              const totalFound =
+                aiList.length + dbList.length + varList.length + metaList.length + envList.length;
+
+              return (
+                <div className="space-y-5">
+                  {totalFound === 0 && (
+                    <div className="bg-white dark:bg-[#161B22] border border-dashed border-stone-300 dark:border-slate-700 rounded-2xl p-8 text-center text-xs text-slate-500">
+                      لا توجد توكينات أو أسرار مطابقة أو لم يتم ضبط مفاتيح بعد. أضف مفاتيحك من تبويب «كل المتغيرات والتوكينات» أو «مفاتيح الـ AI».
+                    </div>
+                  )}
+
+                  {aiList.length > 0 && (
+                    <div className="bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
+                      <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                        مفاتيح الذكاء الاصطناعي ({aiList.length})
+                      </h4>
+                      <div className="space-y-2.5">
+                        {aiList.map((k) => (
+                          <div key={k.id} className="space-y-2">
+                            {renderSecretRow(
+                              `rev_ai_${k.id}`,
+                              k.label,
+                              `${k.provider.toUpperCase()}${k.model ? ` · ${k.model}` : ''}${
+                                k.baseUrl ? ` · ${k.baseUrl}` : ''
+                              }`,
+                              k.apiKey,
+                              k.source === 'vault' ? 'الخزنة المشفرة' : 'متغيرات الاستضافة',
+                            )}
+                            {k.extraFields.map((fld) =>
+                              renderSecretRow(
+                                `rev_ai_fld_${k.id}_${fld.id}`,
+                                `${k.label} › ${fld.key}`,
+                                'حقل إضافي تابع لمفتاح الذكاء',
+                                fld.value,
+                              ),
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {dbList.length > 0 && (
+                    <div className="bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
+                      <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                        قواعد بيانات Supabase ومفاتيحها ({dbList.length})
+                      </h4>
+                      <div className="space-y-2.5">
+                        {dbList.map((d) => (
+                          <div key={d.id} className="space-y-2">
+                            {renderSecretRow(
+                              `rev_db_url_${d.id}`,
+                              `${d.label} (SUPABASE_URL)`,
+                              'رابط المشروع',
+                              d.projectUrl,
+                              d.source === 'vault' ? 'الخزنة المشفرة' : 'متغيرات الاستضافة',
+                            )}
+                            {renderSecretRow(
+                              `rev_db_key_${d.id}`,
+                              `${d.label} (SUPABASE_KEY)`,
+                              'مفتاح الاتصال السري (Service Role / Secret)',
+                              d.apiKey,
+                              d.source === 'vault' ? 'الخزنة المشفرة' : 'متغيرات الاستضافة',
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {varList.length > 0 && (
+                    <div className="bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
+                      <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                        المتغيرات والتوكينات المخصصة ({varList.length})
+                      </h4>
+                      <div className="space-y-2.5">
+                        {varList.map((v) => (
+                          <div key={v.id} className="space-y-2">
+                            {renderSecretRow(
+                              `rev_var_${v.id}`,
+                              v.name,
+                              `${v.label}${v.notes ? ` · ${v.notes}` : ''}`,
+                              v.value,
+                              VARIABLE_CATEGORY_LABELS[v.category],
+                            )}
+                            {v.extraFields.map((fld) =>
+                              renderSecretRow(
+                                `rev_var_fld_${v.id}_${fld.id}`,
+                                `${v.name}__${fld.key}`,
+                                `حقل فرعي داخل ${v.name}`,
+                                fld.value,
+                              ),
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {metaList.length > 0 && (
+                    <div className="bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
+                      <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                        توكينات القنوات (واتساب وفيسبوك) ({metaList.length})
+                      </h4>
+                      <div className="space-y-2.5">
+                        {metaList.map((m) =>
+                          renderSecretRow(
+                            `rev_meta_${m.key}`,
+                            m.key,
+                            m.label,
+                            m.value,
+                            m.source === 'vault' ? 'الخزنة المشفرة' : 'متغيرات الاستضافة',
+                          ),
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {envList.length > 0 && (
+                    <div className="bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
+                      <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                        أسرار ومتغيرات الاستضافة والخادم ({envList.length})
+                      </h4>
+                      <div className="space-y-2.5">
+                        {envList.map((e) =>
+                          renderSecretRow(
+                            `rev_env_${e.key}`,
+                            e.key,
+                            e.label,
+                            e.value,
+                            e.category,
+                          ),
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()
+          )}
+        </section>
+      )}
 
       {/* SECTION: Unified Variables, Tokens & Extra Custom Fields */}
       {sectionTab === 'variables' && (

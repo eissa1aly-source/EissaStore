@@ -174,13 +174,14 @@ export function QuickAiKeyPromptCard({
       });
       const data = (await res.json()) as {
         error?: string;
+        scanSummary?: { total: number; working: number; failed: number };
         summary?: { total: number; working: number; failed: number };
       };
       if (!res.ok) {
         throw new Error(data.error || 'تعذر فحص المفاتيح المتاحة.');
       }
       await onVaultChanged?.();
-      const s = data.summary || { total: 0, working: 0, failed: 0 };
+      const s = data.scanSummary || data.summary || { total: 0, working: 0, failed: 0 };
       if (s.working > 0) {
         setStatusMessage({
           type: 'ok',

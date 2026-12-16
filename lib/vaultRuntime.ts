@@ -272,6 +272,7 @@ export function getMasterKeyMaterial(env: VaultEnvHints, fallbackKey: string): s
     (env.VAULT_MASTER_KEY || '').trim() ||
     (env.SESSION_SECRET || '').trim() ||
     (env.ADMIN_PASSWORD || '').trim() ||
+    (env.SUPABASE_SERVICE_ROLE_KEY || '').trim() ||
     fallbackKey
   );
 }
@@ -840,7 +841,25 @@ const IGNORED_DYNAMIC_ENV_KEYS = new Set([
   'PORT',
   'PATH',
   'HOME',
+  'PWD',
+  'SHELL',
+  'TERM',
+  'USER',
+  'HOSTNAME',
+  'LANG',
+  'SHLVL',
+  'OLDPWD',
+  'TMPDIR',
+  'COLORTERM',
+  'EDITOR',
+  'PAGER',
 ]);
+
+function isSystemShellEnvKey(key: string): boolean {
+  return /^(npm_|NODE_|NVM_|VSCODE_|XDG_|LC_|LS_COLORS|COLORFGBG|DEBIAN_|GNOME_|QT_|GTK_|DBUS_|SSH_|GPG_|TERM_|CLOUDFLARE_INTERNAL)/i.test(
+    key,
+  );
+}
 
 export function mergeDynamicEnvIntoHints(
   baseHints: VaultEnvHints,
@@ -850,8 +869,8 @@ export function mergeDynamicEnvIntoHints(
   for (const [k, v] of Object.entries(rawEnv || {})) {
     if (typeof v !== 'string') continue;
     const val = v.trim();
-    if (!val || val.length < 8) continue;
-    if (IGNORED_DYNAMIC_ENV_KEYS.has(k.toUpperCase())) continue;
+    if (!val || val.length < 4) continue;
+    if (IGNORED_DYNAMIC_ENV_KEYS.has(k.toUpperCase()) || isSystemShellEnvKey(k)) continue;
     if (!(k in out) || !out[k]) {
       out[k] = val;
     }
@@ -2589,4 +2608,336 @@ export function applyBulkVaultImport(
 
   return { nextVault, importedCount, summary };
 }
+
+export interface VaultDbSyncStatus {
+  synced: boolean;
+  dbLabel?: string;
+  tableMissing?: boolean;
+  lastSyncedAt?: number;
+  lastError?: string;
+}
+
+export async function saveEncryptedVaultToSupabase(
+  allDbs: VaultDatabaseRecord[],
+  encryptedBlob: string,
+  claimedAdminJson = '',
+): Promise<VaultDbSyncStatus> {
+  if (!allDbs || allDbs.length === 0) {
+    return {
+      synced: false,
+      lastError: 'لم يتم ربط قاعدة بيانات Supabase بعد.',
+    };
+  }
+
+  let tableMissing = false;
+  let lastError: string | undefined;
+
+  for (const db of allDbs) {
+    try {
+      const baseUrl = validateSupabaseUrl(db.projectUrl);
+      const res = await fetch(`${baseUrl}/rest/v1/store_vault_state?on_conflict=id`, {
+        method: 'POST',
+        headers: supabaseHeaders(db.apiKey, {
+          Prefer: 'resolution=merge-duplicates,return=minimal',
+        }),
+        body: JSON.stringify({
+          id: 'primary',
+          encrypted_blob: encryptedBlob,
+          claimed_admin_json: claimedAdminJson,
+          updated_at: new Date().toISOString(),
+        }),
+      });
+      if (res.ok) {
+        return {
+          synced: true,
+          dbLabel: db.label,
+          tableMissing: false,
+          lastSyncedAt: Date.now(),
+        };
+      }
+      const errText = await res.text().catch(() => '');
+      if (
+        res.status === 404 ||
+        /store_vault_state|PGRST205|42P01|does not exist/i.test(errText)
+      ) {
+        tableMissing = true;
+        lastError =
+          'جدول store_vault_state غير موجود بعد في Supabase — نفّذ كود SQL المحدّث داخل SQL Editor لحفظ الأسرار تلقائياً في القاعدة.';
+      } else {
+        lastError = `تعذر حفظ الأسرار في ${db.label} (${res.status}): ${errText.slice(0, 140)}`;
+      }
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : 'تعذر الاتصال بـ Supabase.';
+    }
+  }
+
+  return {
+    synced: false,
+    tableMissing,
+    lastError,
+  };
+}
+
+export async function loadEncryptedVaultFromSupabase(allDbs: VaultDatabaseRecord[]): Promise<{
+  encryptedBlob?: string;
+  claimedAdminJson?: string;
+  dbLabel?: string;
+  tableMissing?: boolean;
+  lastError?: string;
+} | null> {
+  if (!allDbs || allDbs.length === 0) return null;
+
+  for (const db of allDbs) {
+    try {
+      const baseUrl = validateSupabaseUrl(db.projectUrl);
+      const res = await fetch(
+        `${baseUrl}/rest/v1/store_vault_state?id=eq.primary&select=encrypted_blob,claimed_admin_json,updated_at&limit=1`,
+        { headers: supabaseHeaders(db.apiKey) },
+      );
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        if (
+          res.status === 404 ||
+          /store_vault_state|PGRST205|42P01|does not exist/i.test(errText)
+        ) {
+          return { tableMissing: true };
+        }
+        continue;
+      }
+      const rows = (await res.json()) as Array<{
+        encrypted_blob?: string;
+        claimed_admin_json?: string;
+      }>;
+      if (Array.isArray(rows) && rows.length > 0) {
+        return {
+          encryptedBlob: rows[0].encrypted_blob || undefined,
+          claimedAdminJson: rows[0].claimed_admin_json || undefined,
+          dbLabel: db.label,
+        };
+      }
+    } catch {
+      // Try next database
+    }
+  }
+
+  return null;
+}
+
+export interface AdminRevealPayload {
+  revealedAt: string;
+  dbSyncStatus?: VaultDbSyncStatus;
+  aiKeys: Array<{
+    id: string;
+    label: string;
+    provider: VaultAiProvider;
+    model?: string;
+    baseUrl?: string;
+    apiKey: string;
+    source: 'vault' | 'env';
+    lastStatus: AiKeyStatus;
+    extraFields: Array<{ id: string; key: string; value: string; isSecret: boolean }>;
+  }>;
+  databases: Array<{
+    id: string;
+    label: string;
+    projectUrl: string;
+    apiKey: string;
+    source: 'vault' | 'env';
+    status: DbHealthStatus;
+  }>;
+  customVariables: Array<{
+    id: string;
+    name: string;
+    label: string;
+    category: VaultVariableCategory;
+    value: string;
+    notes?: string;
+    isSecret: boolean;
+    extraFields: Array<{ id: string; key: string; value: string; isSecret: boolean }>;
+  }>;
+  metaChannels: Array<{
+    key: string;
+    label: string;
+    value: string;
+    source: 'vault' | 'env';
+  }>;
+  hostEnvSecrets: Array<{
+    key: string;
+    label: string;
+    category: 'ai' | 'database' | 'channel' | 'security' | 'other';
+    value: string;
+  }>;
+}
+
+const KNOWN_HOST_ENV_META: Array<{
+  key: string;
+  label: string;
+  category: 'ai' | 'database' | 'channel' | 'security' | 'other';
+}> = [
+  { key: 'ADMIN_PASSWORD', label: 'كلمة مرور لوحة تحكم الأدمن', category: 'security' },
+  { key: 'SESSION_SECRET', label: 'مفتاح توقيع جلسات الأدمن', category: 'security' },
+  { key: 'VAULT_MASTER_KEY', label: 'مفتاح التشفير الرئيسي للخزنة (AES-256-GCM)', category: 'security' },
+  { key: 'SUPABASE_URL', label: 'رابط مشروع Supabase الأساسي', category: 'database' },
+  { key: 'SUPABASE_SERVICE_ROLE_KEY', label: 'مفتاح صلاحية Supabase السري', category: 'database' },
+  { key: 'GEMINI_API_KEY', label: 'مفتاح Google Gemini', category: 'ai' },
+  { key: 'GROQ_API_KEY', label: 'مفتاح Groq السريع', category: 'ai' },
+  { key: 'OPENROUTER_API_KEY', label: 'مفتاح OpenRouter المجاني', category: 'ai' },
+  { key: 'CEREBRAS_API_KEY', label: 'مفتاح Cerebras المجاني', category: 'ai' },
+  { key: 'SAMBANOVA_API_KEY', label: 'مفتاح SambaNova المجاني', category: 'ai' },
+  { key: 'MISTRAL_API_KEY', label: 'مفتاح Mistral AI', category: 'ai' },
+  { key: 'HUGGINGFACE_API_KEY', label: 'مفتاح Hugging Face', category: 'ai' },
+  { key: 'HF_TOKEN', label: 'توكن Hugging Face (HF_TOKEN)', category: 'ai' },
+  { key: 'NVIDIA_API_KEY', label: 'مفتاح NVIDIA NIM', category: 'ai' },
+  { key: 'TOGETHER_API_KEY', label: 'مفتاح Together AI', category: 'ai' },
+  { key: 'FIREWORKS_API_KEY', label: 'مفتاح Fireworks AI', category: 'ai' },
+  { key: 'DEEPSEEK_API_KEY', label: 'مفتاح DeepSeek', category: 'ai' },
+  { key: 'OPENAI_COMPATIBLE_API_KEY', label: 'مفتاح مزود AI مخصص', category: 'ai' },
+  { key: 'OPENAI_COMPATIBLE_BASE_URL', label: 'رابط Base URL لمزود AI مخصص', category: 'ai' },
+  { key: 'OPENAI_API_KEY', label: 'مفتاح OpenAI / متوافق', category: 'ai' },
+  { key: 'OPENAI_BASE_URL', label: 'رابط OpenAI Base URL', category: 'ai' },
+  { key: 'META_VERIFY_TOKEN', label: 'توكن تحقق Webhook واتساب وفيسبوك', category: 'channel' },
+  { key: 'WHATSAPP_ACCESS_TOKEN', label: 'توكن WhatsApp Cloud API', category: 'channel' },
+  { key: 'WHATSAPP_PHONE_NUMBER_ID', label: 'معرّف رقم واتساب للأعمال', category: 'channel' },
+  { key: 'FACEBOOK_PAGE_ACCESS_TOKEN', label: 'توكن صفحة فيسبوك', category: 'channel' },
+  { key: 'FACEBOOK_PAGE_ID', label: 'معرّف صفحة فيسبوك الرقمي', category: 'channel' },
+];
+
+export function buildAdminVaultRevealPayload(
+  vault: VaultSecretsPayload,
+  env: VaultEnvHints,
+  allTrackedDbs: VaultDatabaseRecord[],
+  dbSyncStatus?: VaultDbSyncStatus,
+): AdminRevealPayload {
+  const replaced = vault.replacedEnvIds || [];
+
+  const seenAiKeys = new Set<string>();
+  const aiKeys: AdminRevealPayload['aiKeys'] = [];
+  for (const k of [...vault.aiKeys].sort((a, b) => a.priority - b.priority)) {
+    seenAiKeys.add(k.apiKey.trim());
+    aiKeys.push({
+      id: k.id,
+      label: k.label,
+      provider: k.provider,
+      model: k.model,
+      baseUrl: k.baseUrl,
+      apiKey: k.apiKey,
+      source: 'vault',
+      lastStatus: k.lastStatus,
+      extraFields: (k.extraFields || []).map((f) => ({
+        id: f.id,
+        key: f.key,
+        value: f.value,
+        isSecret: f.isSecret,
+      })),
+    });
+  }
+  for (const k of buildEnvAiCandidates(env).filter((x) => !replaced.includes(x.id))) {
+    if (seenAiKeys.has(k.apiKey.trim())) continue;
+    seenAiKeys.add(k.apiKey.trim());
+    aiKeys.push({
+      id: k.id,
+      label: k.label,
+      provider: k.provider,
+      model: k.model,
+      baseUrl: k.baseUrl,
+      apiKey: k.apiKey,
+      source: 'env',
+      lastStatus: k.lastStatus,
+      extraFields: [],
+    });
+  }
+
+  const databases: AdminRevealPayload['databases'] = allTrackedDbs.map((db) => ({
+    id: db.id,
+    label: db.label,
+    projectUrl: db.projectUrl,
+    apiKey: db.apiKey,
+    source: db.id === 'env_supabase' ? 'env' : 'vault',
+    status: db.status,
+  }));
+
+  const customVariables: AdminRevealPayload['customVariables'] = (vault.customVariables || []).map(
+    (v) => ({
+      id: v.id,
+      name: v.name,
+      label: v.label,
+      category: v.category,
+      value: v.value,
+      notes: v.notes,
+      isSecret: v.isSecret,
+      extraFields: (v.extraFields || []).map((f) => ({
+        id: f.id,
+        key: f.key,
+        value: f.value,
+        isSecret: f.isSecret,
+      })),
+    }),
+  );
+
+  const effMeta = resolveEffectiveMetaChannels(vault.metaChannels, env);
+  const metaChannels: AdminRevealPayload['metaChannels'] = [];
+  const pushMeta = (
+    key: string,
+    label: string,
+    value: string | undefined,
+    src: 'vault' | 'env' | 'none',
+  ) => {
+    if (value && value.trim()) {
+      metaChannels.push({
+        key,
+        label,
+        value: value.trim(),
+        source: src === 'vault' ? 'vault' : 'env',
+      });
+    }
+  };
+  pushMeta('META_VERIFY_TOKEN', 'توكن التحقق من Webhook', effMeta.metaVerifyToken, effMeta.source.verifyToken);
+  pushMeta('WHATSAPP_ACCESS_TOKEN', 'توكن واتساب Cloud API', effMeta.whatsappAccessToken, effMeta.source.whatsapp);
+  pushMeta('WHATSAPP_PHONE_NUMBER_ID', 'معرّف رقم واتساب للأعمال', effMeta.whatsappPhoneNumberId, effMeta.source.whatsapp);
+  pushMeta('FACEBOOK_PAGE_ACCESS_TOKEN', 'توكن صفحة فيسبوك', effMeta.facebookPageAccessToken, effMeta.source.facebook);
+  pushMeta('FACEBOOK_PAGE_ID', 'معرّف صفحة فيسبوك', effMeta.facebookPageId, effMeta.source.facebook);
+
+  const envRecord = env as Record<string, string | undefined>;
+  const hostEnvSecrets: AdminRevealPayload['hostEnvSecrets'] = [];
+  const emittedEnvKeys = new Set<string>();
+
+  for (const spec of KNOWN_HOST_ENV_META) {
+    const val = (envRecord[spec.key] || '').trim();
+    if (!val) continue;
+    emittedEnvKeys.add(spec.key);
+    hostEnvSecrets.push({
+      key: spec.key,
+      label: spec.label,
+      category: spec.category,
+      value: val,
+    });
+  }
+
+  for (const [k, rawVal] of Object.entries(envRecord)) {
+    if (emittedEnvKeys.has(k) || typeof rawVal !== 'string') continue;
+    const val = rawVal.trim();
+    if (!val || isSystemShellEnvKey(k)) continue;
+    if (/^(NODE_ENV|PORT|PATH|HOME|PWD|SHELL|TERM|USER|HOSTNAME|LANG|SHLVL|OLDPWD|TMPDIR)$/i.test(k)) {
+      continue;
+    }
+    emittedEnvKeys.add(k);
+    hostEnvSecrets.push({
+      key: k,
+      label: `متغير الاستضافة (${k})`,
+      category: /KEY|TOKEN|SECRET|PASS/i.test(k) ? 'security' : 'other',
+      value: val,
+    });
+  }
+
+  return {
+    revealedAt: new Date().toISOString(),
+    dbSyncStatus,
+    aiKeys,
+    databases,
+    customVariables,
+    metaChannels,
+    hostEnvSecrets,
+  };
+}
+
 

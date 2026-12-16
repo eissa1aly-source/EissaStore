@@ -328,11 +328,11 @@ export function BackupAndDriveHub({
       const res = await fetch('/api/admin/vault/export-encrypted', {
         headers: { Authorization: `Bearer ${adminToken}` },
       });
-      const data = (await res.json()) as { encryptedBlob?: string; error?: string };
       if (res.status === 401) {
         onAdminSessionInvalid?.();
-        throw new Error(data.error || 'انتهت جلسة الأدمن. يرجى تسجيل الدخول مرة أخرى.');
+        return;
       }
+      const data = (await res.json()) as { encryptedBlob?: string; error?: string };
       if (!res.ok || !data.encryptedBlob) {
         throw new Error(data.error || 'تعذر تصدير النسخة المشفرة.');
       }
@@ -376,10 +376,11 @@ export function BackupAndDriveHub({
         },
         body: JSON.stringify({ password: unlockPassword }),
       });
-      const data = (await res.json()) as ExportBundleResponse;
-      if (res.status === 401 && data.error?.includes('هذه الصلاحية متاحة للأدمن')) {
+      if (res.status === 401) {
         onAdminSessionInvalid?.();
+        return;
       }
+      const data = (await res.json()) as ExportBundleResponse;
       if (!res.ok) {
         throw new Error(data.error || 'تعذر فتح ملف التوكينات الكامل.');
       }
@@ -425,6 +426,10 @@ export function BackupAndDriveHub({
             },
             body: JSON.stringify({ encryptedBlob: parsed.encryptedBlob }),
           });
+          if (res.status === 401) {
+            onAdminSessionInvalid?.();
+            return;
+          }
           const data = (await res.json()) as { error?: string };
           if (!res.ok) throw new Error(data.error || 'تعذر فك تشفير الملف.');
           await onVaultRestored();
@@ -439,6 +444,10 @@ export function BackupAndDriveHub({
           },
           body: JSON.stringify({ jsonBundle: parsed }),
         });
+        if (res.status === 401) {
+          onAdminSessionInvalid?.();
+          return;
+        }
         const data = (await res.json()) as { importedCount?: number; error?: string };
         if (!res.ok) throw new Error(data.error || 'تعذر استيراد ملف JSON.');
         await onVaultRestored();
@@ -480,6 +489,10 @@ export function BackupAndDriveHub({
         },
         body: JSON.stringify({ entries }),
       });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
       const data = (await res.json()) as { importedCount?: number; error?: string };
       if (!res.ok) throw new Error(data.error || 'تعذر استيراد المتغيرات من الملف.');
       await onVaultRestored();

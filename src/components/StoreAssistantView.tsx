@@ -648,7 +648,7 @@ export function StoreAssistantView({
     }
 
     if (!adminToken) {
-      setErrorMsg('هذه الصلاحية متاحة للأدمن فقط. يرجى تسجيل دخول الأدمن.');
+      setErrorMsg('انتهت جلسة الأدمن، يرجى تسجيل الدخول مرة أخرى للمتابعة.');
       return;
     }
 
