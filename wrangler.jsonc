@@ -2,8 +2,7 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "eissa-aly-store",
   "main": "worker/index.ts",
-  "compatibility_date": "2025-11-01",
-  "keep_vars": true,
+  "compatibility_date": "2026-12-16",
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
