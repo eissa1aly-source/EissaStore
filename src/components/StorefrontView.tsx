@@ -21,7 +21,13 @@ import {
   type SocialChannel,
   generateSafeId,
 } from '../lib/firebase';
-import { compressImageFile, safeParseJsonResponse } from '../lib/mediaProcessing';
+import {
+  compressImageFile,
+  isAiKeyRequiredClientError,
+  safeParseJsonResponse,
+  type ProcessedImagePayload,
+} from '../lib/mediaProcessing';
+import { QuickAiKeyPromptCard } from './QuickAiKeyPromptCard';
 
 export interface CartEntry {
   product: ProductItem;
@@ -30,6 +36,7 @@ export interface CartEntry {
 
 interface StorefrontViewProps {
   isAdmin: boolean;
+  adminToken?: string | null;
   storeProfile: StoreProfileItem;
   products: ProductItem[];
   cart: CartEntry[];
@@ -44,6 +51,7 @@ interface StorefrontViewProps {
   onPlaceOrder: (order: Omit<StoreOrderItem, 'createdAtMs' | 'updatedAtMs'>) => Promise<void>;
   onOpenAssistant: () => void;
   onOpenMediaMatcher?: () => void;
+  onVaultChanged?: () => void | Promise<void>;
 }
 
 const CURRENCY_LABELS: Record<string, string> = {
@@ -59,6 +67,7 @@ function formatPrice(price: number, currency: string): string {
 
 export function StorefrontView({
   isAdmin,
+  adminToken = null,
   storeProfile,
   products,
   cart,
@@ -70,6 +79,7 @@ export function StorefrontView({
   onPlaceOrder,
   onOpenAssistant,
   onOpenMediaMatcher,
+  onVaultChanged,
 }: StorefrontViewProps) {
   const [selectedCategory, setSelectedCategory] = useState('الكل');
   const [searchQuery, setSearchQuery] = useState('');
@@ -85,6 +95,8 @@ export function StorefrontView({
     matchedIds: string[];
   } | null>(null);
   const [visualError, setVisualError] = useState<string | null>(null);
+  const [visualKeyRequired, setVisualKeyRequired] = useState(false);
+  const [lastVisualPayload, setLastVisualPayload] = useState<ProcessedImagePayload | null>(null);
   const visualInputRef = useRef<HTMLInputElement | null>(null);
 
   // Cart & Checkout Drawer
@@ -168,16 +180,12 @@ export function StorefrontView({
     return 'https://www.facebook.com';
   };
 
-  const handleVisualSearchFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-
+  const executeVisualSearch = async (processed: ProcessedImagePayload) => {
     setVisualSearching(true);
     setVisualError(null);
+    setVisualKeyRequired(false);
+    setLastVisualPayload(processed);
     try {
-      const processed = await compressImageFile(file, { maxDimension: 1280, quality: 0.85 });
-
       const res = await fetch('/api/store/visual-search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -213,9 +221,26 @@ export function StorefrontView({
       });
       setSelectedCategory('الكل');
     } catch (err) {
-      setVisualError(err instanceof Error ? err.message : 'فشل البحث البصري.');
+      const msg = err instanceof Error ? err.message : 'فشل البحث البصري.';
+      setVisualError(msg);
+      if (isAiKeyRequiredClientError(err)) {
+        setVisualKeyRequired(true);
+      }
     } finally {
       setVisualSearching(false);
+    }
+  };
+
+  const handleVisualSearchFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    try {
+      const processed = await compressImageFile(file, { maxDimension: 1280, quality: 0.85 });
+      await executeVisualSearch(processed);
+    } catch (err) {
+      setVisualError(err instanceof Error ? err.message : 'تعذر ضغط الصورة للبحث.');
     }
   };
 
@@ -476,7 +501,27 @@ export function StorefrontView({
           </div>
 
           {/* Visual Search Result Banner */}
-          {visualError && (
+          {visualKeyRequired && (
+            <QuickAiKeyPromptCard
+              isAdmin={isAdmin}
+              adminToken={adminToken}
+              errorText={visualError}
+              onDismiss={() => {
+                setVisualKeyRequired(false);
+                setVisualError(null);
+              }}
+              onVaultChanged={onVaultChanged}
+              onKeyReady={async () => {
+                setVisualKeyRequired(false);
+                setVisualError(null);
+                if (lastVisualPayload) {
+                  await executeVisualSearch(lastVisualPayload);
+                }
+              }}
+            />
+          )}
+
+          {visualError && !visualKeyRequired && (
             <div className="p-4 bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 rounded-xl flex items-center justify-between gap-3 text-xs text-rose-800 dark:text-rose-200">
               <div className="flex items-center gap-2">
                 <AlertCircle className="w-4 h-4 shrink-0" />

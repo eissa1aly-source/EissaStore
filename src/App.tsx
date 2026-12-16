@@ -81,12 +81,24 @@ export default function App() {
   const [adminAuthError, setAdminAuthError] = useState<string | null>(null);
   const [adminAuthLoading, setAdminAuthLoading] = useState(false);
 
-  const [provider, setProvider] = useState<AiProvider | 'openai_compatible'>('gemini');
+  const [provider, setProvider] = useState<AiProvider | 'openai_compatible'>('auto');
   const [voiceName, setVoiceName] = useState<VoiceName>('Kore');
-  const [providerStatus, setProviderStatus] = useState({
-    geminiConfigured: true,
+  const [providerStatus, setProviderStatus] = useState<{
+    geminiConfigured: boolean;
+    groqConfigured: boolean;
+    openaiCompatibleConfigured: boolean;
+    anyAiConfigured: boolean;
+    availableKeyCount: number;
+    workingProviders: string[];
+    supabaseConfigured: boolean;
+    whatsappWebhookConfigured: boolean;
+  }>({
+    geminiConfigured: false,
     groqConfigured: false,
     openaiCompatibleConfigured: false,
+    anyAiConfigured: false,
+    availableKeyCount: 0,
+    workingProviders: [],
     supabaseConfigured: false,
     whatsappWebhookConfigured: false,
   });
@@ -148,12 +160,20 @@ export default function App() {
 
   const refreshProviderStatus = useCallback(async () => {
     try {
-      const res = await fetch('/api/providers');
+      const res = await fetch('/api/providers', { cache: 'no-store' });
       const data = await res.json();
       setProviderStatus({
         geminiConfigured: Boolean(data.geminiConfigured),
         groqConfigured: Boolean(data.groqConfigured),
         openaiCompatibleConfigured: Boolean(data.openaiCompatibleConfigured),
+        anyAiConfigured: Boolean(
+          data.anyAiConfigured ||
+            data.groqConfigured ||
+            data.openaiCompatibleConfigured ||
+            data.geminiConfigured,
+        ),
+        availableKeyCount: Number(data.availableKeyCount) || 0,
+        workingProviders: Array.isArray(data.workingProviders) ? data.workingProviders : [],
         supabaseConfigured: Boolean(data.supabaseConfigured),
         whatsappWebhookConfigured: Boolean(data.whatsappWebhookConfigured),
       });
@@ -240,13 +260,13 @@ export default function App() {
       if (nextUser) {
         try {
           const [prefs, profile, cloudProducts, cloudOrders, cloudInquiries] = await Promise.all([
-            ensureUserProfile(nextUser, 'gemini', voiceName),
+            ensureUserProfile(nextUser, 'auto', voiceName),
             fetchOrCreateStoreProfile(nextUser.uid),
             fetchUserProducts(nextUser.uid),
             fetchUserOrders(nextUser.uid),
             fetchUserInquiries(nextUser.uid),
           ]);
-          setProvider(prefs.preferredProvider);
+          setProvider(prefs.preferredProvider === 'groq' ? 'groq' : 'auto');
           setVoiceName(prefs.preferredVoice);
           setStoreProfile(
             profile.storeName === 'دار أثير للتجارة الحديثة'
@@ -875,6 +895,7 @@ export default function App() {
           {activeTab === 'store' && (
             <StorefrontView
               isAdmin={isAdmin}
+              adminToken={adminToken}
               storeProfile={storeProfile}
               products={products}
               cart={cart}
@@ -886,6 +907,7 @@ export default function App() {
               onPlaceOrder={handlePlaceOrder}
               onOpenAssistant={() => setActiveTab('assistant')}
               onOpenMediaMatcher={isAdmin ? () => setActiveTab('mediaMatcher') : undefined}
+              onVaultChanged={syncEncryptedVaultBackup}
             />
           )}
 
@@ -895,6 +917,7 @@ export default function App() {
               currency={storeProfile.currency}
               onPublishProducts={handlePublishExtractedProducts}
               onOpenStorefront={() => setActiveTab('store')}
+              onVaultChanged={syncEncryptedVaultBackup}
             />
           )}
 
@@ -917,6 +940,7 @@ export default function App() {
               onPublishProducts={handlePublishExtractedProducts}
               onOpenStorefront={() => setActiveTab('store')}
               onOpenMediaMatcher={isAdmin ? () => setActiveTab('mediaMatcher') : undefined}
+              onVaultChanged={syncEncryptedVaultBackup}
             />
           )}
 
@@ -991,6 +1015,9 @@ export default function App() {
             <FreeStackGuide
               groqConfigured={providerStatus.groqConfigured}
               geminiConfigured={providerStatus.geminiConfigured}
+              anyAiConfigured={providerStatus.anyAiConfigured}
+              availableKeyCount={providerStatus.availableKeyCount}
+              workingProviders={providerStatus.workingProviders}
               firestoreConnected={firestoreConnected}
             />
           )}

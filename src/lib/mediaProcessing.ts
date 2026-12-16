@@ -28,26 +28,67 @@ export function formatVideoTimestamp(seconds: number): string {
   return `${mins}:${secs}`;
 }
 
+export type ApiClientError = Error & {
+  code?: string;
+  needKey?: boolean;
+  status?: number;
+};
+
+export function createApiClientError(
+  message: string,
+  meta?: { code?: string; needKey?: boolean; status?: number },
+): ApiClientError {
+  const err = new Error(message) as ApiClientError;
+  if (meta?.code) err.code = meta.code;
+  if (meta?.needKey) err.needKey = meta.needKey;
+  if (typeof meta?.status === 'number') err.status = meta.status;
+  return err;
+}
+
+export function isAiKeyRequiredClientError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as Partial<ApiClientError>;
+  if (e.code === 'AI_KEY_REQUIRED' || e.needKey === true) return true;
+  const msg = typeof e.message === 'string' ? e.message : '';
+  return (
+    msg.includes('AI_KEY_REQUIRED') ||
+    msg.includes('لا يوجد مفتاح') ||
+    msg.includes('مفتاح ذكاء') ||
+    msg.includes('أضف مفتاح') ||
+    msg.includes('لم تستجب') ||
+    msg.includes('غير مضبوط')
+  );
+}
+
 export async function safeParseJsonResponse<T = Record<string, unknown>>(
   res: Response,
   fallbackError: string,
 ): Promise<T> {
   const raw = await res.text();
-  let parsed: T & { error?: string };
+  let parsed: T & { error?: string; code?: string; needKey?: boolean };
   try {
-    parsed = (raw ? JSON.parse(raw) : {}) as T & { error?: string };
+    parsed = (raw ? JSON.parse(raw) : {}) as T & {
+      error?: string;
+      code?: string;
+      needKey?: boolean;
+    };
   } catch {
     if (!res.ok) {
-      throw new Error(
+      throw createApiClientError(
         res.status === 413
           ? 'حجم الملفات المرسلة كبير جداً. تم تقليصه تلقائياً أو يمكنك تقليل عدد الصور في الدفعة.'
           : `${fallbackError} (HTTP ${res.status})`,
+        { status: res.status },
       );
     }
-    throw new Error(fallbackError);
+    throw createApiClientError(fallbackError, { status: res.status });
   }
   if (!res.ok) {
-    throw new Error(parsed.error || `${fallbackError} (HTTP ${res.status})`);
+    throw createApiClientError(parsed.error || `${fallbackError} (HTTP ${res.status})`, {
+      code: parsed.code,
+      needKey: parsed.needKey,
+      status: res.status,
+    });
   }
   return parsed;
 }

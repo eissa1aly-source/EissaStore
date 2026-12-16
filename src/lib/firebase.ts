@@ -186,7 +186,7 @@ export function generateSafeId(prefix: string): string {
   return `${prefix}_${Date.now()}_${rand}`.slice(0, SCHEMA_LIMITS.ID_MAX);
 }
 
-export type AiProvider = 'gemini' | 'groq';
+export type AiProvider = 'auto' | 'gemini' | 'groq';
 export type VoiceName = 'Kore' | 'Puck' | 'Zephyr' | 'Fenrir' | 'Charon';
 export type StoreCurrency = 'EGP' | 'SAR' | 'USD';
 export type SocialChannel = 'whatsapp' | 'facebook' | 'storefront';
@@ -383,17 +383,18 @@ export async function signOutUser(): Promise<void> {
 
 export async function ensureUserProfile(
   user: User,
-  preferredProvider: AiProvider = 'gemini',
+  preferredProvider: AiProvider = 'auto',
   preferredVoice: VoiceName = 'Kore',
 ): Promise<{ preferredProvider: AiProvider; preferredVoice: VoiceName }> {
   const path = `users/${user.uid}`;
+  const firestoreProvider: 'gemini' | 'groq' = preferredProvider === 'groq' ? 'groq' : 'gemini';
   try {
     const ref = doc(db, 'users', user.uid);
     const snap = await getDocFromServer(ref);
     if (snap.exists()) {
       const data = snap.data();
       return {
-        preferredProvider: data.preferredProvider === 'groq' ? 'groq' : 'gemini',
+        preferredProvider: data.preferredProvider === 'groq' ? 'groq' : 'auto',
         preferredVoice: ['Kore', 'Puck', 'Zephyr', 'Fenrir', 'Charon'].includes(data.preferredVoice)
           ? (data.preferredVoice as VoiceName)
           : 'Kore',
@@ -406,7 +407,7 @@ export async function ensureUserProfile(
     await setDoc(ref, {
       uid: user.uid,
       displayName,
-      preferredProvider,
+      preferredProvider: firestoreProvider,
       preferredVoice,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -423,13 +424,14 @@ export async function updateUserPreferences(
   preferredVoice: VoiceName,
 ): Promise<void> {
   const path = `users/${user.uid}`;
+  const firestoreProvider: 'gemini' | 'groq' = preferredProvider === 'groq' ? 'groq' : 'gemini';
   try {
     const ref = doc(db, 'users', user.uid);
     await updateDoc(ref, {
       displayName:
         (user.displayName || 'مستخدم أثير').trim().slice(0, SCHEMA_LIMITS.DISPLAY_NAME_MAX) ||
         'مستخدم أثير',
-      preferredProvider,
+      preferredProvider: firestoreProvider,
       preferredVoice,
       updatedAt: serverTimestamp(),
     });

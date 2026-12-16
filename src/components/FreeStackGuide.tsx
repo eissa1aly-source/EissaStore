@@ -3,6 +3,9 @@ import { CheckCircle2, Clock } from 'lucide-react';
 interface FreeStackGuideProps {
   groqConfigured: boolean;
   geminiConfigured: boolean;
+  anyAiConfigured?: boolean;
+  availableKeyCount?: number;
+  workingProviders?: string[];
   firestoreConnected: boolean;
 }
 
@@ -33,8 +36,13 @@ const DATABASE_COMPARISON = [
 export function FreeStackGuide({
   groqConfigured,
   geminiConfigured,
+  anyAiConfigured = false,
+  availableKeyCount = 0,
+  workingProviders = [],
   firestoreConnected,
 }: FreeStackGuideProps) {
+  const freeAiReady = anyAiConfigured || groqConfigured || geminiConfigured;
+
   return (
     <div className="max-w-5xl mx-auto px-4 sm:px-6 py-8 space-y-10">
       <section className="space-y-3">
@@ -42,8 +50,9 @@ export function FreeStackGuide({
           دليل البنية المجانية وقاعدة البيانات
         </h1>
         <p className="text-sm sm:text-base text-slate-600 dark:text-slate-400 leading-relaxed max-w-3xl">
-          يعمل هذا التطبيق حالياً ببنية مجانية بالكامل تجمع بين الذكاء الاصطناعي التفاعلي، تحويل
-          الصوت، توليد الصور، وحفظ المحادثات سحابياً.
+          يعمل المتجر بمرونة كاملة على أي مفتاح ذكاء اصطناعي مجاني بدون إلزام بـ Gemini: يبحث النظام
+          تلقائياً في المتغيرات والخزنة عن أي مفتاح شغال من Groq أو OpenRouter (:free) أو Cerebras
+          أو SambaNova أو Mistral أو Hugging Face أو NVIDIA أو Together AI.
         </p>
       </section>
 
@@ -51,27 +60,29 @@ export function FreeStackGuide({
       <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-2">
           <div className="flex items-center justify-between gap-2">
-            <h2 className="text-sm font-bold">Gemini 4 Flash + الصوت</h2>
-            {geminiConfigured ? (
+            <h2 className="text-sm font-bold">البحث التلقائي في الذكاء المجاني</h2>
+            {freeAiReady ? (
               <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
                 <CheckCircle2 className="w-4 h-4" />
-                جاهز
+                شغال ({availableKeyCount || workingProviders.length || 1})
               </span>
             ) : (
               <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-700 dark:text-amber-400">
                 <Clock className="w-4 h-4" />
-                بانتظار المفتاح
+                بانتظار مفتاح
               </span>
             )}
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-            يشغّل المحادثة، تحويل الصوت إلى نص، الرد الصوتي، ورسم الفيكتور مجاناً من الخادم.
+            {workingProviders.length > 0
+              ? `المزودات المكتشفة حالياً: ${workingProviders.join(' · ')}`
+              : 'أضف أي مفتاح API مجاني في متغيرات Cloudflare أو خزنة الأدمن وسيعمل تلقائياً.'}
           </p>
         </div>
 
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-2">
           <div className="flex items-center justify-between gap-2">
-            <h2 className="text-sm font-bold">Groq Llama 3.3 + Whisper</h2>
+            <h2 className="text-sm font-bold">Groq Llama + Vision + Whisper</h2>
             {groqConfigured ? (
               <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
                 <CheckCircle2 className="w-4 h-4" />
@@ -80,25 +91,25 @@ export function FreeStackGuide({
             ) : (
               <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-700 dark:text-amber-400">
                 <Clock className="w-4 h-4" />
-                غير مضاف بعد
+                متاح مجاناً
               </span>
             )}
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-            يدعم سرعة استجابة فائقة عبر مفتاح Groq المجاني عند إضافته في الأسرار.
+            مجاني تماماً ويدعم المحادثة وتحليل صور المنتجات ولقطات الفيديو وتفريغ الصوت.
           </p>
         </div>
 
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-2">
           <div className="flex items-center justify-between gap-2">
-            <h2 className="text-sm font-bold">Firebase Firestore</h2>
+            <h2 className="text-sm font-bold">Firebase Firestore + Supabase</h2>
             <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
               <CheckCircle2 className="w-4 h-4" />
               {firestoreConnected ? 'متصل' : 'مهيأ'}
             </span>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-            يحفظ المحادثات وتفضيلاتك وسجل أوامر الصور بأمان كامل لكل مستخدم.
+            يحفظ المنتجات والطلبات والمفاتيح المشفرة بأمان كامل مع التبديل التلقائي بين قواعد البيانات.
           </p>
         </div>
       </section>
@@ -142,24 +153,30 @@ export function FreeStackGuide({
         </div>
       </section>
 
-      {/* How to plug in free Groq API key safely */}
+      {/* Supported Free AI Providers */}
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
         <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
-          خطوات تفعيل مفتاح Groq المجاني الخاص بك بأمان
+          المتغيرات والمفاتيح المجانية المدعومة تلقائياً بدون Gemini
         </h2>
-        <ol className="space-y-3 text-sm text-slate-600 dark:text-slate-300 list-decimal list-inside leading-relaxed">
+        <ol className="space-y-2.5 text-sm text-slate-600 dark:text-slate-300 list-decimal list-inside leading-relaxed">
           <li>
-            افتح لوحة <strong>Settings &gt; Secrets</strong> في المنصة بدلاً من وضع المفتاح داخل
-            المتصفح.
+            يمكنك وضع أي مفتاح مجاني في متغيرات الاستضافة أو خزنة الأدمن مثل:{' '}
+            <code className="font-mono text-teal-600 dark:text-teal-400">GROQ_API_KEY</code> أو{' '}
+            <code className="font-mono text-teal-600 dark:text-teal-400">OPENROUTER_API_KEY</code> أو{' '}
+            <code className="font-mono text-teal-600 dark:text-teal-400">CEREBRAS_API_KEY</code> أو{' '}
+            <code className="font-mono text-teal-600 dark:text-teal-400">SAMBANOVA_API_KEY</code> أو{' '}
+            <code className="font-mono text-teal-600 dark:text-teal-400">MISTRAL_API_KEY</code> أو{' '}
+            <code className="font-mono text-teal-600 dark:text-teal-400">HF_TOKEN</code> أو{' '}
+            <code className="font-mono text-teal-600 dark:text-teal-400">NVIDIA_API_KEY</code>.
           </li>
           <li>
-            أضف متغيراً جديداً باسم <code className="font-mono text-teal-600 dark:text-teal-400">GROQ_API_KEY</code>{' '}
-            والصق مفتاح Groq المجاني الخاص بك.
+            النظام يكتشف أيضاً أي متغير مخصص تضيفه بنمط <code className="font-mono">gsk_...</code> أو{' '}
+            <code className="font-mono">sk-or-...</code> أو <code className="font-mono">hf_...</code> أو{' '}
+            <code className="font-mono">nvapi-...</code> ويجرب المفاتيح الشغالة واحداً تلو الآخر تلقائياً.
           </li>
           <li>
-            ارجع إلى تبويب <strong>المحادثة</strong> واختر <strong>Groq Llama 3.3</strong> لتعمل
-            المحادثة وتحويل الصوت عبر <code className="font-mono">whisper-large-v3-turbo</code>{' '}
-            بسرعة Groq الفائقة.
+            وإذا انتهت حصة كل المفاتيح أو لم يستجب أي مفتاح، ستظهر لك نافذة فورية تتيح فحص كل
+            المفاتيح أو لصق مفتاح مجاني جديد وإعادة تنفيذ نفس الطلب تلقائياً.
           </li>
         </ol>
       </section>
@@ -170,29 +187,24 @@ export function FreeStackGuide({
           خطوات النشر المجاني على Cloudflare (Workers + Static Assets)
         </h2>
         <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-          المشروع مجهز الآن بملفي <code className="font-mono">wrangler.jsonc</code> و
+          المشروع مجهز بملفي <code className="font-mono">wrangler.jsonc</code> و
           <code className="font-mono">worker/index.ts</code> لتشغيل واجهة المتجر وجميع مسارات الذكاء
           الاصطناعي والأدمن مباشرة على الخطة المجانية في Cloudflare.
         </p>
         <ol className="space-y-3 text-sm text-slate-600 dark:text-slate-300 list-decimal list-inside leading-relaxed">
           <li>
-            ارفع الكود إلى مستودع GitHub أو نفّذ محلياً{' '}
-            <code className="font-mono text-teal-600 dark:text-teal-400">npm run build && npx wrangler deploy</code>{' '}
-            (في لوحة Cloudflare Workers &amp; Pages اربط المستودع بأمر البناء{' '}
-            <code className="font-mono">npm run build</code> وأمر النشر{' '}
-            <code className="font-mono">npx wrangler deploy</code>).
+            أمر البناء <code className="font-mono">npm run build</code> وأمر النشر{' '}
+            <code className="font-mono">npx wrangler deploy</code>.
           </li>
           <li>
             من إعدادات العامل في Cloudflare اذهب إلى{' '}
-            <strong>Settings &gt; Variables and Secrets</strong> وأضف الأسرار:{' '}
-            <code className="font-mono">GEMINI_API_KEY</code> و
-            <code className="font-mono">GROQ_API_KEY</code> و
-            <code className="font-mono">ADMIN_PASSWORD</code> و
-            <code className="font-mono">SESSION_SECRET</code>.
+            <strong>Settings &gt; Variables and Secrets</strong> وأضف كلمة مرور الأدمن{' '}
+            <code className="font-mono">ADMIN_PASSWORD</code> مع أي مفتاح AI مجاني تفضله (مثل{' '}
+            <code className="font-mono">GROQ_API_KEY</code> أو{' '}
+            <code className="font-mono">OPENROUTER_API_KEY</code>).
           </li>
           <li>
-            لمزامنة جوجل عبر Firebase بعد النشر، أضف رابط موقعك على Cloudflare (مثل{' '}
-            <code className="font-mono">eissa-aly-store.your-subdomain.workers.dev</code>) داخل{' '}
+            لمزامنة جوجل عبر Firebase بعد النشر، أضف رابط موقعك على Cloudflare داخل{' '}
             <strong>Firebase Console &gt; Authentication &gt; Settings &gt; Authorized domains</strong>.
           </li>
         </ol>

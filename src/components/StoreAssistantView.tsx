@@ -42,8 +42,10 @@ import {
 import {
   compressImageFile,
   extractVideoKeyframes,
+  isAiKeyRequiredClientError,
   safeParseJsonResponse,
 } from '../lib/mediaProcessing';
+import { QuickAiKeyPromptCard } from './QuickAiKeyPromptCard';
 
 interface ExtractedProductDraft {
   name: string;
@@ -79,6 +81,9 @@ interface StoreAssistantViewProps {
     geminiConfigured: boolean;
     groqConfigured: boolean;
     openaiCompatibleConfigured?: boolean;
+    anyAiConfigured?: boolean;
+    availableKeyCount?: number;
+    workingProviders?: string[];
   };
   provider: AiProvider | 'openai_compatible';
   onChangeProvider: (provider: AiProvider | 'openai_compatible') => void;
@@ -96,6 +101,7 @@ interface StoreAssistantViewProps {
   ) => Promise<void>;
   onOpenStorefront: () => void;
   onOpenMediaMatcher?: () => void;
+  onVaultChanged?: () => void | Promise<void>;
 }
 
 const ADMIN_STARTER_PROMPTS = [
@@ -153,6 +159,7 @@ export function StoreAssistantView({
   onPublishProducts,
   onOpenStorefront,
   onOpenMediaMatcher,
+  onVaultChanged,
 }: StoreAssistantViewProps) {
   const [conversations, setConversations] = useState<ConversationItem[]>([]);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
@@ -167,6 +174,8 @@ export function StoreAssistantView({
   const [sending, setSending] = useState(false);
   const [loadingConversations, setLoadingConversations] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [keyRequiredPrompt, setKeyRequiredPrompt] = useState<string | null>(null);
+  const retryActionRef = useRef<(() => Promise<void>) | null>(null);
 
   // Multimodal upload & image intent state
   const [pendingImage, setPendingImage] = useState<PendingImageDecision | null>(null);
@@ -261,7 +270,9 @@ export function StoreAssistantView({
         ? groqModel
         : provider === 'openai_compatible'
           ? 'openai-compatible'
-          : 'gemini-4-hydrogen';
+          : provider === 'auto'
+            ? 'auto-free-ai'
+            : 'gemini-4-hydrogen';
     const title = previewTitle.slice(0, 48) + (previewTitle.length > 48 ? '…' : '');
 
     if (isNew) {
@@ -375,9 +386,25 @@ export function StoreAssistantView({
     }
   };
 
+  const handleAiFailure = (
+    err: unknown,
+    fallbackText: string,
+    retryFn?: () => Promise<void>,
+  ) => {
+    const msg = err instanceof Error ? err.message : fallbackText;
+    if (isAiKeyRequiredClientError(err)) {
+      retryActionRef.current = retryFn || null;
+      setKeyRequiredPrompt(msg);
+      setErrorMsg(null);
+    } else {
+      setErrorMsg(msg);
+    }
+  };
+
   const runVisualSearch = async (target: PendingImageDecision) => {
     setAnalyzingMedia(true);
     setErrorMsg(null);
+    setKeyRequiredPrompt(null);
 
     try {
       const { convId, currentMsgs } = await ensureActiveConv(`بحث بصورة: ${target.fileName}`);
@@ -388,61 +415,73 @@ export function StoreAssistantView({
         ownerId: user?.uid || 'guest',
         role: 'user',
         text: `تم رفع صورة (${target.fileName}) للبحث عن منتج مشابه في المتجر.`,
-        provider: 'gemini',
-        model: 'gemini-4-hydrogen',
+        provider: 'auto',
+        model: 'auto-vision',
         createdAtMs: Date.now(),
         attachedImageDataUrl: target.dataUrl,
       };
       await appendMessage(convId, userMsg, currentMsgs.length + 1);
 
-      const res = await fetch('/api/store/visual-search', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          imageBase64: target.base64,
-          mimeType: target.mimeType,
-          catalog: products.map((p) => ({
-            id: p.id,
-            name: p.name,
-            category: p.category,
-            price: p.price,
-            stock: p.stock,
-            description: p.description,
-          })),
-        }),
-      });
-      const data = await safeParseJsonResponse<{
-        found?: boolean;
-        detectedItem?: string;
-        analysis?: string;
-        matchedIds?: string[];
-      }>(res, 'تعذر البحث في المتجر.');
+      const fetchAndAppend = async () => {
+        setAnalyzingMedia(true);
+        try {
+          const res = await fetch('/api/store/visual-search', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              imageBase64: target.base64,
+              mimeType: target.mimeType,
+              catalog: products.map((p) => ({
+                id: p.id,
+                name: p.name,
+                category: p.category,
+                price: p.price,
+                stock: p.stock,
+                description: p.description,
+              })),
+            }),
+          });
+          const data = await safeParseJsonResponse<{
+            found?: boolean;
+            detectedItem?: string;
+            analysis?: string;
+            matchedIds?: string[];
+            providerUsed?: string;
+            modelUsed?: string;
+          }>(res, 'تعذر البحث في المتجر.');
 
-      const matchedIds = Array.isArray(data.matchedIds) ? data.matchedIds : [];
-      const matched = products.filter((p) => matchedIds.includes(p.id));
-      const found = Boolean(data.found) && matched.length > 0;
+          const matchedIds = Array.isArray(data.matchedIds) ? data.matchedIds : [];
+          const matched = products.filter((p) => matchedIds.includes(p.id));
+          const found = Boolean(data.found) && matched.length > 0;
 
-      const assistantText = found
-        ? `تم العثور على منتجات مطابقة في المتجر (${data.detectedItem || 'المنتج'}):\n\n${data.analysis || ''}`
-        : `هذا المنتج غير موجود في المتجر حالياً.\n\nما يظهر في الصورة: ${
-            data.detectedItem || 'غير محدد'
-          }\n${data.analysis || 'لم نعثر على منتج مطابق أو مشابه في كتالوج المتجر.'}`;
+          const assistantText = found
+            ? `تم العثور على منتجات مطابقة في المتجر (${data.detectedItem || 'المنتج'}):\n\n${data.analysis || ''}`
+            : `هذا المنتج غير موجود في المتجر حالياً.\n\nما يظهر في الصورة: ${
+                data.detectedItem || 'غير محدد'
+              }\n${data.analysis || 'لم نعثر على منتج مطابق أو مشابه في كتالوج المتجر.'}`;
 
-      const assistantMsg: RichAssistantMessage = {
-        id: generateSafeId('msg'),
-        conversationId: convId,
-        ownerId: user?.uid || 'guest',
-        role: 'assistant',
-        text: assistantText,
-        provider: 'gemini',
-        model: 'gemini-4-hydrogen',
-        createdAtMs: Date.now(),
-        matchedProducts: found ? matched : [],
+          const assistantMsg: RichAssistantMessage = {
+            id: generateSafeId('msg'),
+            conversationId: convId,
+            ownerId: user?.uid || 'guest',
+            role: 'assistant',
+            text: assistantText,
+            provider: data.providerUsed === 'groq' ? 'groq' : 'gemini',
+            model: data.modelUsed || 'auto-vision',
+            createdAtMs: Date.now(),
+            matchedProducts: found ? matched : [],
+          };
+          await appendMessage(convId, assistantMsg, currentMsgs.length + 2);
+        } catch (err) {
+          handleAiFailure(err, 'تعذر البحث بالصورة.', fetchAndAppend);
+        } finally {
+          setAnalyzingMedia(false);
+        }
       };
-      await appendMessage(convId, assistantMsg, currentMsgs.length + 2);
+
+      await fetchAndAppend();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'تعذر البحث بالصورة.');
-    } finally {
+      handleAiFailure(err, 'تعذر البحث بالصورة.');
       setAnalyzingMedia(false);
     }
   };
@@ -481,70 +520,98 @@ export function StoreAssistantView({
         };
         await appendMessage(convId, userMsg, currentMsgs.length + 1);
 
-        const res = await fetch('/api/admin/ai/extract-image-codes', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${adminToken}`,
-          },
-          body: JSON.stringify({
-            currency: storeProfile.currency,
-            images: compressed.map((img) => ({
-              id: img.id,
-              fileName: img.fileName,
-              mimeType: img.mimeType,
-              base64: img.base64,
-            })),
-          }),
-        });
-        const data = await safeParseJsonResponse<{
-          summary?: string;
-          images?: Array<{
-            id: string;
-            codes?: string[];
-            productName?: string;
-            category?: string;
-            suggestedPrice?: number;
-            description?: string;
-          }>;
-        }>(res, 'تعذر تحليل مجموعة الصور.');
+        const fetchAndAppendBatch = async () => {
+          setAnalyzingMedia(true);
+          try {
+            const res = await fetch('/api/admin/ai/extract-image-codes', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${adminToken}`,
+              },
+              body: JSON.stringify({
+                currency: storeProfile.currency,
+                images: compressed.map((img) => ({
+                  id: img.id,
+                  fileName: img.fileName,
+                  mimeType: img.mimeType,
+                  base64: img.base64,
+                })),
+              }),
+            });
+            const data = await safeParseJsonResponse<{
+              summary?: string;
+              results?: Array<{
+                imageId: string;
+                codes?: string[];
+                productName?: string;
+                category?: string;
+                detectedPrice?: number;
+                suggestedPrice?: number;
+                description?: string;
+              }>;
+              images?: Array<{
+                id: string;
+                codes?: string[];
+                productName?: string;
+                category?: string;
+                suggestedPrice?: number;
+                description?: string;
+              }>;
+            }>(res, 'تعذر تحليل مجموعة الصور.');
 
-        const resultById = new Map((data.images || []).map((item) => [item.id, item]));
-        const drafts: ExtractedProductDraft[] = [];
-        const draftImages: Array<string | null> = [];
+            const normalizedRows = (data.results || []).map((r) => ({
+              id: r.imageId,
+              codes: r.codes,
+              productName: r.productName,
+              category: r.category,
+              suggestedPrice: r.detectedPrice ?? r.suggestedPrice,
+              description: r.description,
+            }));
+            const resultList = normalizedRows.length > 0 ? normalizedRows : data.images || [];
+            const resultById = new Map(resultList.map((item) => [item.id, item]));
+            const drafts: ExtractedProductDraft[] = [];
+            const draftImages: Array<string | null> = [];
 
-        for (const img of compressed) {
-          const parsed = resultById.get(img.id);
-          const code = parsed?.codes?.[0] || img.fileName.replace(/\.[^.]+$/, '');
-          drafts.push({
-            name: parsed?.productName || `منتج ${code}`,
-            category: parsed?.category || 'عام',
-            price: Number(parsed?.suggestedPrice) || 0,
-            stock: 10,
-            sku: code,
-            description: parsed?.description || `منتج مستخرج من الصورة ${img.fileName}`,
-          });
-          draftImages.push(img.dataUrl);
-        }
+            for (const img of compressed) {
+              const parsed = resultById.get(img.id);
+              const code = parsed?.codes?.[0] || img.fileName.replace(/\.[^.]+$/, '');
+              drafts.push({
+                name: parsed?.productName || `منتج ${code}`,
+                category: parsed?.category || 'عام',
+                price: Number(parsed?.suggestedPrice) || 0,
+                stock: 10,
+                sku: code,
+                description: parsed?.description || `منتج مستخرج من الصورة ${img.fileName}`,
+              });
+              draftImages.push(img.dataUrl);
+            }
 
-        const assistantMsg: RichAssistantMessage = {
-          id: generateSafeId('msg'),
-          conversationId: convId,
-          ownerId: user?.uid || 'guest',
-          role: 'assistant',
-          text:
-            data.summary ||
-            `تم فحص ${compressed.length} صور واستخراج أكوادها وتفاصيلها لتكون جاهزة للنشر في المتجر:`,
-          provider: 'gemini',
-          model: 'gemini-4-hydrogen',
-          createdAtMs: Date.now(),
-          extractedProducts: drafts,
-          extractedImages: draftImages,
+            const assistantMsg: RichAssistantMessage = {
+              id: generateSafeId('msg'),
+              conversationId: convId,
+              ownerId: user?.uid || 'guest',
+              role: 'assistant',
+              text:
+                data.summary ||
+                `تم فحص ${compressed.length} صور واستخراج أكوادها وتفاصيلها لتكون جاهزة للنشر في المتجر:`,
+              provider: 'gemini',
+              model: 'auto-vision',
+              createdAtMs: Date.now(),
+              extractedProducts: drafts,
+              extractedImages: draftImages,
+            };
+            await appendMessage(convId, assistantMsg, currentMsgs.length + 2);
+          } catch (err) {
+            handleAiFailure(err, 'تعذر معالجة مجموعة الصور.', fetchAndAppendBatch);
+          } finally {
+            setAnalyzingMedia(false);
+          }
         };
-        await appendMessage(convId, assistantMsg, currentMsgs.length + 2);
+
+        await fetchAndAppendBatch();
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'تعذر معالجة مجموعة الصور.');
-      } finally {
+        handleAiFailure(err, 'تعذر معالجة مجموعة الصور.');
         setAnalyzingMedia(false);
       }
       return;
@@ -587,6 +654,7 @@ export function StoreAssistantView({
 
     setAnalyzingMedia(true);
     setErrorMsg(null);
+    setKeyRequiredPrompt(null);
 
     try {
       const { convId, currentMsgs } = await ensureActiveConv(`إضافة منتج: ${target.fileName}`);
@@ -597,48 +665,58 @@ export function StoreAssistantView({
         ownerId: user?.uid || 'guest',
         role: 'user',
         text: `تم رفع صورة (${target.fileName}) لإضافتها كمنتج جديد في المتجر.`,
-        provider: 'gemini',
-        model: 'gemini-4-hydrogen',
+        provider: 'auto',
+        model: 'auto-vision',
         createdAtMs: Date.now(),
         attachedImageDataUrl: target.dataUrl,
       };
       await appendMessage(convId, userMsg, currentMsgs.length + 1);
 
-      const res = await fetch('/api/store/analyze-media', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
-        },
-        body: JSON.stringify({
-          mediaBase64: target.base64,
-          mimeType: target.mimeType,
-          fileName: target.fileName,
-          currency: storeProfile.currency,
-          prompt: 'حلل صورة المنتج واقترح اسماً وتصنيفاً وسعراً ووصفاً جاهزاً للنشر في المتجر.',
-        }),
-      });
-      const data = await safeParseJsonResponse<{
-        summary?: string;
-        products?: ExtractedProductDraft[];
-      }>(res, 'تعذر تحليل الصورة.');
+      const fetchAndAppendSingle = async () => {
+        setAnalyzingMedia(true);
+        try {
+          const res = await fetch('/api/store/analyze-media', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${adminToken}`,
+            },
+            body: JSON.stringify({
+              mediaBase64: target.base64,
+              mimeType: target.mimeType,
+              fileName: target.fileName,
+              currency: storeProfile.currency,
+              prompt: 'حلل صورة المنتج واقترح اسماً وتصنيفاً وسعراً ووصفاً جاهزاً للنشر في المتجر.',
+            }),
+          });
+          const data = await safeParseJsonResponse<{
+            summary?: string;
+            products?: ExtractedProductDraft[];
+          }>(res, 'تعذر تحليل الصورة.');
 
-      const assistantMsg: RichAssistantMessage = {
-        id: generateSafeId('msg'),
-        conversationId: convId,
-        ownerId: user?.uid || 'guest',
-        role: 'assistant',
-        text: data.summary || 'جهّزت لك بيانات المنتج من الصورة، راجعها واضغط نشر للمتجر:',
-        provider: 'gemini',
-        model: 'gemini-4-hydrogen',
-        createdAtMs: Date.now(),
-        extractedProducts: data.products || [],
-        attachedImageDataUrl: target.dataUrl,
+          const assistantMsg: RichAssistantMessage = {
+            id: generateSafeId('msg'),
+            conversationId: convId,
+            ownerId: user?.uid || 'guest',
+            role: 'assistant',
+            text: data.summary || 'جهّزت لك بيانات المنتج من الصورة، راجعها واضغط نشر للمتجر:',
+            provider: 'gemini',
+            model: 'auto-vision',
+            createdAtMs: Date.now(),
+            extractedProducts: data.products || [],
+            attachedImageDataUrl: target.dataUrl,
+          };
+          await appendMessage(convId, assistantMsg, currentMsgs.length + 2);
+        } catch (err) {
+          handleAiFailure(err, 'تعذر معالجة الصورة.', fetchAndAppendSingle);
+        } finally {
+          setAnalyzingMedia(false);
+        }
       };
-      await appendMessage(convId, assistantMsg, currentMsgs.length + 2);
+
+      await fetchAndAppendSingle();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'تعذر معالجة الصورة.');
-    } finally {
+      handleAiFailure(err, 'تعذر معالجة الصورة.');
       setAnalyzingMedia(false);
     }
   };
@@ -685,78 +763,114 @@ export function StoreAssistantView({
         };
         await appendMessage(convId, userMsg, currentMsgs.length + 1);
 
-        const res = await fetch('/api/admin/ai/analyze-video-codes', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${adminToken}`,
-          },
-          body: JSON.stringify({
-            currency: storeProfile.currency,
-            notes: input.trim(),
-            frames: frames.map((f) => ({
-              id: f.id,
-              timestampSec: f.timestampSec,
-              timestampLabel: f.timestampLabel,
-              mimeType: f.mimeType,
-              base64: f.base64,
-            })),
-          }),
-        });
-        const data = await safeParseJsonResponse<{
-          summary?: string;
-          frames?: Array<{
-            id: string;
-            hasProductCode?: boolean;
-            codes?: string[];
-            productName?: string;
-            category?: string;
-            suggestedPrice?: number;
-            description?: string;
-          }>;
-        }>(res, 'تعذر تحليل الفيديو واستخراج الأكواد.');
+        const fetchAndAppendVideo = async () => {
+          setAnalyzingMedia(true);
+          try {
+            const res = await fetch('/api/admin/ai/analyze-video-codes', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${adminToken}`,
+              },
+              body: JSON.stringify({
+                currency: storeProfile.currency,
+                userNotes: input.trim(),
+                frames: frames.map((f) => ({
+                  id: f.id,
+                  index: f.index,
+                  timestampSec: f.timestampSec,
+                  timestampLabel: f.timestampLabel,
+                  mimeType: f.mimeType,
+                  base64: f.base64,
+                })),
+              }),
+            });
+            const data = await safeParseJsonResponse<{
+              summary?: string;
+              results?: Array<{
+                frameId: string;
+                hasProductCode?: boolean;
+                codes?: string[];
+                productName?: string;
+                category?: string;
+                detectedPrice?: number;
+                suggestedPrice?: number;
+                description?: string;
+              }>;
+              frames?: Array<{
+                id: string;
+                hasProductCode?: boolean;
+                codes?: string[];
+                productName?: string;
+                category?: string;
+                suggestedPrice?: number;
+                description?: string;
+              }>;
+            }>(res, 'تعذر تحليل الفيديو واستخراج الأكواد.');
 
-        const frameById = new Map(frames.map((f) => [f.id, f]));
-        const codedFrames = (data.frames || []).filter(
-          (f) => f.hasProductCode || (f.codes && f.codes.length > 0),
-        );
-        const sourceFrames = codedFrames.length > 0 ? codedFrames : (data.frames || []).slice(0, 4);
+            const frameById = new Map(frames.map((f) => [f.id, f]));
+            const normalizedFrames = (data.results || []).map((r) => ({
+              id: r.frameId,
+              hasProductCode: r.hasProductCode,
+              codes: r.codes,
+              productName: r.productName,
+              category: r.category,
+              suggestedPrice: r.detectedPrice ?? r.suggestedPrice,
+              description: r.description,
+            }));
+            const allParsedFrames =
+              normalizedFrames.length > 0 ? normalizedFrames : data.frames || [];
+            const codedFrames = allParsedFrames.filter(
+              (f) => f.hasProductCode || (f.codes && f.codes.length > 0),
+            );
+            const sourceFrames =
+              codedFrames.length > 0 ? codedFrames : allParsedFrames.slice(0, 4);
 
-        const drafts: ExtractedProductDraft[] = [];
-        const draftImages: Array<string | null> = [];
+            const drafts: ExtractedProductDraft[] = [];
+            const draftImages: Array<string | null> = [];
 
-        for (const item of sourceFrames) {
-          const orig = frameById.get(item.id);
-          const code = item.codes?.[0] || '';
-          drafts.push({
-            name: item.productName || (code ? `منتج ${code}` : `منتج من الفيديو (${orig?.timestampLabel || ''})`),
-            category: item.category || 'عام',
-            price: Number(item.suggestedPrice) || 0,
-            stock: 10,
-            sku: code || `VID-${orig?.index ?? 0}`,
-            description:
-              item.description ||
-              (code ? `منتج بالكود ${code} مستخرج من الفيديو` : 'منتج مستخرج من لقطة الفيديو'),
-          });
-          draftImages.push(orig?.dataUrl || null);
-        }
+            for (const item of sourceFrames) {
+              const orig = frameById.get(item.id);
+              const code = item.codes?.[0] || '';
+              drafts.push({
+                name:
+                  item.productName ||
+                  (code ? `منتج ${code}` : `منتج من الفيديو (${orig?.timestampLabel || ''})`),
+                category: item.category || 'عام',
+                price: Number(item.suggestedPrice) || 0,
+                stock: 10,
+                sku: code || `VID-${orig?.index ?? 0}`,
+                description:
+                  item.description ||
+                  (code ? `منتج بالكود ${code} مستخرج من الفيديو` : 'منتج مستخرج من لقطة الفيديو'),
+              });
+              draftImages.push(orig?.dataUrl || null);
+            }
 
-        const assistantMsg: RichAssistantMessage = {
-          id: generateSafeId('msg'),
-          conversationId: convId,
-          ownerId: user?.uid || 'guest',
-          role: 'assistant',
-          text:
-            data.summary ||
-            `تم فحص ${frames.length} لقطة من الفيديو واستخراج ${codedFrames.length} صورة مكتوب عليها أكواد منتجات:`,
-          provider: 'gemini',
-          model: 'gemini-4-hydrogen',
-          createdAtMs: Date.now(),
-          extractedProducts: drafts,
-          extractedImages: draftImages,
+            const assistantMsg: RichAssistantMessage = {
+              id: generateSafeId('msg'),
+              conversationId: convId,
+              ownerId: user?.uid || 'guest',
+              role: 'assistant',
+              text:
+                data.summary ||
+                `تم فحص ${frames.length} لقطة من الفيديو واستخراج ${codedFrames.length} صورة مكتوب عليها أكواد منتجات:`,
+              provider: 'gemini',
+              model: 'auto-vision',
+              createdAtMs: Date.now(),
+              extractedProducts: drafts,
+              extractedImages: draftImages,
+            };
+            await appendMessage(convId, assistantMsg, currentMsgs.length + 2);
+            setInput('');
+          } catch (err) {
+            handleAiFailure(err, 'فشل تحليل الفيديو المرفق.', fetchAndAppendVideo);
+          } finally {
+            setAnalyzingMedia(false);
+          }
         };
-        await appendMessage(convId, assistantMsg, currentMsgs.length + 2);
-        setInput('');
+
+        await fetchAndAppendVideo();
         return;
       }
 
@@ -789,48 +903,58 @@ export function StoreAssistantView({
         ownerId: user?.uid || 'guest',
         role: 'user',
         text: `تم رفع ${kindLabel}: ${file.name} لتنظيمه واستخراج بيانات المتجر.`,
-        provider: 'gemini',
-        model: 'gemini-4-hydrogen',
+        provider: 'auto',
+        model: 'auto-free-ai',
         createdAtMs: Date.now(),
       };
       await appendMessage(convId, userMsg, currentMsgs.length + 1);
 
-      const res = await fetch('/api/store/analyze-media', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
-        },
-        body: JSON.stringify({
-          mediaBase64,
-          mimeType: file.type || (kind === 'audio' ? 'audio/mp3' : 'application/pdf'),
-          textContent,
-          fileName: file.name,
-          currency: storeProfile.currency,
-          prompt: input.trim(),
-        }),
-      });
-      const data = await safeParseJsonResponse<{
-        summary?: string;
-        products?: ExtractedProductDraft[];
-      }>(res, 'تعذر تحليل الملف.');
+      const fetchAndAppendDoc = async () => {
+        setAnalyzingMedia(true);
+        try {
+          const res = await fetch('/api/store/analyze-media', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${adminToken}`,
+            },
+            body: JSON.stringify({
+              mediaBase64,
+              mimeType: file.type || (kind === 'audio' ? 'audio/mp3' : 'application/pdf'),
+              textContent,
+              fileName: file.name,
+              currency: storeProfile.currency,
+              prompt: input.trim(),
+            }),
+          });
+          const data = await safeParseJsonResponse<{
+            summary?: string;
+            products?: ExtractedProductDraft[];
+          }>(res, 'تعذر تحليل الملف.');
 
-      const assistantMsg: RichAssistantMessage = {
-        id: generateSafeId('msg'),
-        conversationId: convId,
-        ownerId: user?.uid || 'guest',
-        role: 'assistant',
-        text: data.summary || 'تم تحليل الملف وتجهيز المنتجات المقترحة:',
-        provider: 'gemini',
-        model: 'gemini-4-hydrogen',
-        createdAtMs: Date.now(),
-        extractedProducts: data.products || [],
+          const assistantMsg: RichAssistantMessage = {
+            id: generateSafeId('msg'),
+            conversationId: convId,
+            ownerId: user?.uid || 'guest',
+            role: 'assistant',
+            text: data.summary || 'تم تحليل الملف وتجهيز المنتجات المقترحة:',
+            provider: 'gemini',
+            model: 'auto-free-ai',
+            createdAtMs: Date.now(),
+            extractedProducts: data.products || [],
+          };
+          await appendMessage(convId, assistantMsg, currentMsgs.length + 2);
+          setInput('');
+        } catch (err) {
+          handleAiFailure(err, 'فشل تحليل الملف المرفق.', fetchAndAppendDoc);
+        } finally {
+          setAnalyzingMedia(false);
+        }
       };
-      await appendMessage(convId, assistantMsg, currentMsgs.length + 2);
-      setInput('');
+
+      await fetchAndAppendDoc();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'فشل تحليل الملف المرفق.');
-    } finally {
+      handleAiFailure(err, 'فشل تحليل الملف المرفق.');
       setAnalyzingMedia(false);
     }
   };
@@ -923,6 +1047,7 @@ export function StoreAssistantView({
     const content = (overrideText ?? input).trim();
     if (!content || sending) return;
     setErrorMsg(null);
+    setKeyRequiredPrompt(null);
     if (!overrideText) setInput('');
     setSending(true);
 
@@ -932,7 +1057,9 @@ export function StoreAssistantView({
         ? groqModel
         : provider === 'openai_compatible'
           ? 'openai-compatible'
-          : 'gemini-4-hydrogen';
+          : provider === 'auto'
+            ? 'auto-free-ai'
+            : 'gemini-4-hydrogen';
     try {
       const { convId, currentMsgs } = await ensureActiveConv(content);
       const userMsg: RichAssistantMessage = {
@@ -947,49 +1074,58 @@ export function StoreAssistantView({
       };
       await appendMessage(convId, userMsg, currentMsgs.length + 1);
 
-      const res = await fetch('/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          provider,
-          model: provider === 'groq' ? groqModel : undefined,
-          messages: [...currentMsgs, userMsg].map((m) => ({ role: m.role, text: m.text })),
-          catalog: products.map((p) => ({
-            id: p.id,
-            name: p.name,
-            category: p.category,
-            price: p.price,
-            stock: p.stock,
-            description: p.description,
-          })),
-        }),
-      });
-      const data = (await res.json()) as {
-        reply?: string;
-        providerUsed?: AiProvider | 'openai_compatible';
-        modelUsed?: string;
-        error?: string;
-      };
-      if (!res.ok || !data.reply) throw new Error(data.error || 'تعذر الحصول على رد.');
+      const fetchAndAppendChat = async () => {
+        setSending(true);
+        try {
+          const res = await fetch('/api/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              provider,
+              model: provider === 'groq' ? groqModel : undefined,
+              messages: [...currentMsgs, userMsg].map((m) => ({ role: m.role, text: m.text })),
+              catalog: products.map((p) => ({
+                id: p.id,
+                name: p.name,
+                category: p.category,
+                price: p.price,
+                stock: p.stock,
+                description: p.description,
+              })),
+            }),
+          });
+          const data = await safeParseJsonResponse<{
+            reply?: string;
+            providerUsed?: AiProvider | 'openai_compatible';
+            modelUsed?: string;
+          }>(res, 'تعذر الحصول على رد.');
+          if (!data.reply) throw new Error('تعذر الحصول على رد من الذكاء الاصطناعي.');
 
-      const assistantMsg: RichAssistantMessage = {
-        id: generateSafeId('msg'),
-        conversationId: convId,
-        ownerId: user?.uid || 'guest',
-        role: 'assistant',
-        text: data.reply,
-        provider: data.providerUsed === 'groq' ? 'groq' : 'gemini',
-        model: data.modelUsed || modelName,
-        createdAtMs: Date.now(),
-      };
-      await appendMessage(convId, assistantMsg, currentMsgs.length + 2);
+          const assistantMsg: RichAssistantMessage = {
+            id: generateSafeId('msg'),
+            conversationId: convId,
+            ownerId: user?.uid || 'guest',
+            role: 'assistant',
+            text: data.reply,
+            provider: data.providerUsed === 'groq' ? 'groq' : 'gemini',
+            model: data.modelUsed || modelName,
+            createdAtMs: Date.now(),
+          };
+          await appendMessage(convId, assistantMsg, currentMsgs.length + 2);
 
-      if (autoSpeak) {
-        playMessageAudio(assistantMsg.id, assistantMsg.text);
-      }
+          if (autoSpeak) {
+            playMessageAudio(assistantMsg.id, assistantMsg.text);
+          }
+        } catch (err) {
+          handleAiFailure(err, 'حدث خطأ أثناء الإرسال.', fetchAndAppendChat);
+        } finally {
+          setSending(false);
+        }
+      };
+
+      await fetchAndAppendChat();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'حدث خطأ أثناء الإرسال.');
-    } finally {
+      handleAiFailure(err, 'حدث خطأ أثناء الإرسال.');
       setSending(false);
     }
   };
@@ -1184,20 +1320,20 @@ export function StoreAssistantView({
               <PanelRightOpen className="w-5 h-5" />
             </button>
 
-            <div className="flex items-center gap-1 p-1 bg-stone-100 dark:bg-slate-800 rounded-lg">
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-stone-100 dark:bg-slate-800 rounded-lg">
               <button
                 type="button"
                 onClick={() => {
-                  onChangeProvider('gemini');
-                  if (user) updateUserPreferences(user, 'gemini', voiceName).catch(() => {});
+                  onChangeProvider('auto');
+                  if (user) updateUserPreferences(user, 'auto', voiceName).catch(() => {});
                 }}
                 className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                  provider === 'gemini'
-                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-sm'
+                  provider === 'auto'
+                    ? 'bg-teal-700 text-white shadow-sm'
                     : 'text-slate-600 dark:text-slate-400'
                 }`}
               >
-                Gemini 4 Flash (متعدد الوسائط)
+                تلقائي (يبحث عن أي مفتاح شغال)
               </button>
               <button
                 type="button"
@@ -1211,19 +1347,33 @@ export function StoreAssistantView({
                     : 'text-slate-600 dark:text-slate-400'
                 }`}
               >
-                Groq Llama 3.3
+                Groq
               </button>
-              {providerStatus.openaiCompatibleConfigured && (
+              <button
+                type="button"
+                onClick={() => onChangeProvider('openai_compatible')}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  provider === 'openai_compatible'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                مزودات مجانية / مخصص
+              </button>
+              {providerStatus.geminiConfigured && (
                 <button
                   type="button"
-                  onClick={() => onChangeProvider('openai_compatible')}
+                  onClick={() => {
+                    onChangeProvider('gemini');
+                    if (user) updateUserPreferences(user, 'gemini', voiceName).catch(() => {});
+                  }}
                   className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    provider === 'openai_compatible'
+                    provider === 'gemini'
                       ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-sm'
                       : 'text-slate-600 dark:text-slate-400'
                   }`}
                 >
-                  مزود AI مخصص
+                  Gemini
                 </button>
               )}
             </div>
@@ -1243,13 +1393,30 @@ export function StoreAssistantView({
           </div>
 
           <div className="flex items-center gap-2.5">
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() =>
+                  setKeyRequiredPrompt((prev) =>
+                    prev === null
+                      ? 'يمكنك فحص المفاتيح المتاحة في المتغيرات والخزنة أو إضافة أي مفتاح AI مجاني مباشرة هنا.'
+                      : null,
+                  )
+                }
+                className="px-2.5 py-1.5 text-xs font-medium text-teal-800 dark:text-teal-200 bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 hover:border-teal-600 rounded-lg whitespace-nowrap"
+              >
+                {providerStatus.workingProviders && providerStatus.workingProviders.length > 0
+                  ? `المفاتيح (${providerStatus.availableKeyCount || providerStatus.workingProviders.length})`
+                  : 'إضافة / فحص مفتاح مجاني'}
+              </button>
+            )}
             <select
               value={voiceName}
               onChange={(e) => {
                 const v = e.target.value as VoiceName;
                 onChangeVoice(v);
                 if (user) {
-                  updateUserPreferences(user, provider === 'groq' ? 'groq' : 'gemini', v).catch(
+                  updateUserPreferences(user, provider === 'groq' ? 'groq' : 'auto', v).catch(
                     () => {},
                   );
                 }
@@ -1278,18 +1445,31 @@ export function StoreAssistantView({
           </div>
         </div>
 
-        {provider === 'groq' && !providerStatus.groqConfigured && (
-          <div className="mx-4 sm:mx-6 mt-4 p-3.5 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-xl flex items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200">
+        {providerStatus.workingProviders && providerStatus.workingProviders.length > 0 && !keyRequiredPrompt && (
+          <div className="mx-4 sm:mx-6 mt-3 px-3.5 py-2 bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-200/80 dark:border-emerald-900 rounded-xl flex items-center justify-between gap-2 text-[11px] text-emerald-800 dark:text-emerald-300">
             <span>
-              أضف <code className="font-mono">GROQ_API_KEY</code> في Settings &gt; Secrets لتفعيل Groq، أو استخدم Gemini 4 Flash الآن.
+              التبديل التلقائي نشط · المزودات الجاهزة: {providerStatus.workingProviders.join(' · ')}
             </span>
-            <button
-              type="button"
-              onClick={() => onChangeProvider('gemini')}
-              className="px-3 py-1 bg-white dark:bg-slate-900 border border-amber-300 rounded-md whitespace-nowrap"
-            >
-              استخدام Gemini
-            </button>
+          </div>
+        )}
+
+        {keyRequiredPrompt !== null && (
+          <div className="mx-4 sm:mx-6 mt-4">
+            <QuickAiKeyPromptCard
+              isAdmin={isAdmin}
+              adminToken={adminToken}
+              errorText={keyRequiredPrompt}
+              onDismiss={() => setKeyRequiredPrompt(null)}
+              onVaultChanged={onVaultChanged}
+              onOpenStorefront={onOpenStorefront}
+              onKeyReady={async () => {
+                setKeyRequiredPrompt(null);
+                setErrorMsg(null);
+                const retry = retryActionRef.current;
+                retryActionRef.current = null;
+                if (retry) await retry();
+              }}
+            />
           </div>
         )}
 

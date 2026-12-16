@@ -5,6 +5,20 @@ export type DbHealthStatus = 'active' | 'nearly_full' | 'full' | 'unreachable' |
 export interface VaultEnvHints {
   GEMINI_API_KEY?: string;
   GROQ_API_KEY?: string;
+  OPENROUTER_API_KEY?: string;
+  CEREBRAS_API_KEY?: string;
+  SAMBANOVA_API_KEY?: string;
+  MISTRAL_API_KEY?: string;
+  HUGGINGFACE_API_KEY?: string;
+  HF_TOKEN?: string;
+  NVIDIA_API_KEY?: string;
+  TOGETHER_API_KEY?: string;
+  FIREWORKS_API_KEY?: string;
+  DEEPSEEK_API_KEY?: string;
+  OPENAI_COMPATIBLE_API_KEY?: string;
+  OPENAI_COMPATIBLE_BASE_URL?: string;
+  OPENAI_BASE_URL?: string;
+  OPENAI_API_KEY?: string;
   SUPABASE_URL?: string;
   SUPABASE_SERVICE_ROLE_KEY?: string;
   VAULT_MASTER_KEY?: string;
@@ -602,35 +616,369 @@ export function toPublicDatabaseView(
   };
 }
 
+export interface FreeAiPresetSpec {
+  id: string;
+  envKeys: string[];
+  provider: VaultAiProvider;
+  label: string;
+  baseUrl?: string;
+  chatModel: string;
+  visionModel?: string;
+}
+
+export const FREE_AI_PROVIDER_PRESETS: FreeAiPresetSpec[] = [
+  {
+    id: 'groq',
+    envKeys: ['GROQ_API_KEY'],
+    provider: 'groq',
+    label: 'Groq (مجاني سريع)',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    chatModel: 'llama-3.3-70b-versatile',
+    visionModel: 'meta-llama/llama-4-scout-17b-16e-instruct',
+  },
+  {
+    id: 'openrouter',
+    envKeys: ['OPENROUTER_API_KEY'],
+    provider: 'openai_compatible',
+    label: 'OpenRouter (مجاني :free)',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    chatModel: 'meta-llama/llama-3.3-70b-instruct:free',
+    visionModel: 'google/gemma-3-27b-it:free',
+  },
+  {
+    id: 'cerebras',
+    envKeys: ['CEREBRAS_API_KEY'],
+    provider: 'openai_compatible',
+    label: 'Cerebras (مجاني)',
+    baseUrl: 'https://api.cerebras.ai/v1',
+    chatModel: 'llama-3.3-70b',
+  },
+  {
+    id: 'sambanova',
+    envKeys: ['SAMBANOVA_API_KEY'],
+    provider: 'openai_compatible',
+    label: 'SambaNova (مجاني + صور)',
+    baseUrl: 'https://api.sambanova.ai/v1',
+    chatModel: 'Meta-Llama-3.3-70B-Instruct',
+    visionModel: 'Llama-3.2-11B-Vision-Instruct',
+  },
+  {
+    id: 'mistral',
+    envKeys: ['MISTRAL_API_KEY'],
+    provider: 'openai_compatible',
+    label: 'Mistral AI (مجاني + صور)',
+    baseUrl: 'https://api.mistral.ai/v1',
+    chatModel: 'mistral-small-latest',
+    visionModel: 'pixtral-12b-2409',
+  },
+  {
+    id: 'huggingface',
+    envKeys: ['HUGGINGFACE_API_KEY', 'HF_TOKEN'],
+    provider: 'openai_compatible',
+    label: 'Hugging Face (مجاني)',
+    baseUrl: 'https://router.huggingface.co/v1',
+    chatModel: 'Qwen/Qwen2.5-72B-Instruct',
+    visionModel: 'Qwen/Qwen2.5-VL-7B-Instruct',
+  },
+  {
+    id: 'nvidia',
+    envKeys: ['NVIDIA_API_KEY'],
+    provider: 'openai_compatible',
+    label: 'NVIDIA NIM (مجاني)',
+    baseUrl: 'https://integrate.api.nvidia.com/v1',
+    chatModel: 'meta/llama-3.3-70b-instruct',
+  },
+  {
+    id: 'together',
+    envKeys: ['TOGETHER_API_KEY'],
+    provider: 'openai_compatible',
+    label: 'Together AI (مجاني)',
+    baseUrl: 'https://api.together.xyz/v1',
+    chatModel: 'meta-llama/Llama-3.3-70B-Instruct-Turbo-Free',
+  },
+  {
+    id: 'fireworks',
+    envKeys: ['FIREWORKS_API_KEY'],
+    provider: 'openai_compatible',
+    label: 'Fireworks AI',
+    baseUrl: 'https://api.fireworks.ai/inference/v1',
+    chatModel: 'accounts/fireworks/models/llama-v3p3-70b-instruct',
+  },
+  {
+    id: 'deepseek',
+    envKeys: ['DEEPSEEK_API_KEY'],
+    provider: 'openai_compatible',
+    label: 'DeepSeek',
+    baseUrl: 'https://api.deepseek.com/v1',
+    chatModel: 'deepseek-chat',
+  },
+  {
+    id: 'gemini',
+    envKeys: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+    provider: 'gemini',
+    label: 'Google Gemini',
+    chatModel: 'gemini-4-hydrogen',
+    visionModel: 'gemini-4-hydrogen',
+  },
+];
+
+export function detectFreeAiPresetFromVar(
+  rawKeyName: string,
+  rawValue: string,
+  explicitBaseUrl?: string,
+): { provider: VaultAiProvider; baseUrl?: string; model: string; label: string } | null {
+  const upper = rawKeyName.trim().toUpperCase();
+  const val = rawValue.trim();
+  if (!val || val.length < 8) return null;
+
+  for (const preset of FREE_AI_PROVIDER_PRESETS) {
+    if (preset.envKeys.some((prefix) => upper === prefix || upper.startsWith(`${prefix}_`))) {
+      return {
+        provider: preset.provider,
+        baseUrl: preset.baseUrl,
+        model: preset.chatModel,
+        label: preset.label,
+      };
+    }
+  }
+
+  // Value prefix auto-detection when user enters a custom variable name
+  if (val.startsWith('gsk_')) {
+    return {
+      provider: 'groq',
+      baseUrl: 'https://api.groq.com/openai/v1',
+      model: 'llama-3.3-70b-versatile',
+      label: `${rawKeyName} (Groq)`,
+    };
+  }
+  if (val.startsWith('sk-or-')) {
+    return {
+      provider: 'openai_compatible',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      model: 'meta-llama/llama-3.3-70b-instruct:free',
+      label: `${rawKeyName} (OpenRouter)`,
+    };
+  }
+  if (val.startsWith('csk-')) {
+    return {
+      provider: 'openai_compatible',
+      baseUrl: 'https://api.cerebras.ai/v1',
+      model: 'llama-3.3-70b',
+      label: `${rawKeyName} (Cerebras)`,
+    };
+  }
+  if (val.startsWith('hf_')) {
+    return {
+      provider: 'openai_compatible',
+      baseUrl: 'https://router.huggingface.co/v1',
+      model: 'Qwen/Qwen2.5-72B-Instruct',
+      label: `${rawKeyName} (HuggingFace)`,
+    };
+  }
+  if (val.startsWith('nvapi-')) {
+    return {
+      provider: 'openai_compatible',
+      baseUrl: 'https://integrate.api.nvidia.com/v1',
+      model: 'meta/llama-3.3-70b-instruct',
+      label: `${rawKeyName} (NVIDIA NIM)`,
+    };
+  }
+  if (val.startsWith('AIza')) {
+    return {
+      provider: 'gemini',
+      model: 'gemini-4-hydrogen',
+      label: `${rawKeyName} (Gemini)`,
+    };
+  }
+
+  if (
+    explicitBaseUrl &&
+    (upper.includes('OPENAI') || upper.includes('AI_KEY') || upper.includes('LLM'))
+  ) {
+    try {
+      const cleanBase = validateCustomAiBaseUrl(explicitBaseUrl);
+      return {
+        provider: 'openai_compatible',
+        baseUrl: cleanBase,
+        model: 'gpt-4o-mini',
+        label: rawKeyName,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  if (upper.startsWith('OPENAI_COMPATIBLE_API_KEY') && explicitBaseUrl) {
+    try {
+      const cleanBase = validateCustomAiBaseUrl(explicitBaseUrl);
+      return {
+        provider: 'openai_compatible',
+        baseUrl: cleanBase,
+        model: 'gpt-4o-mini',
+        label: rawKeyName,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+const IGNORED_DYNAMIC_ENV_KEYS = new Set([
+  'ADMIN_PASSWORD',
+  'SESSION_SECRET',
+  'VAULT_MASTER_KEY',
+  'SUPABASE_URL',
+  'SUPABASE_SERVICE_ROLE_KEY',
+  'META_VERIFY_TOKEN',
+  'WHATSAPP_ACCESS_TOKEN',
+  'WHATSAPP_PHONE_NUMBER_ID',
+  'FACEBOOK_PAGE_ACCESS_TOKEN',
+  'FACEBOOK_PAGE_ID',
+  'NODE_ENV',
+  'PORT',
+  'PATH',
+  'HOME',
+]);
+
+export function mergeDynamicEnvIntoHints(
+  baseHints: VaultEnvHints,
+  rawEnv: Record<string, unknown>,
+): VaultEnvHints & Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = { ...baseHints };
+  for (const [k, v] of Object.entries(rawEnv || {})) {
+    if (typeof v !== 'string') continue;
+    const val = v.trim();
+    if (!val || val.length < 8) continue;
+    if (IGNORED_DYNAMIC_ENV_KEYS.has(k.toUpperCase())) continue;
+    if (!(k in out) || !out[k]) {
+      out[k] = val;
+    }
+  }
+  return out as VaultEnvHints & Record<string, string | undefined>;
+}
+
 export function buildEnvAiCandidates(env: VaultEnvHints): VaultAiKeyRecord[] {
   const list: VaultAiKeyRecord[] = [];
-  if (env.GEMINI_API_KEY?.trim()) {
-    list.push({
-      id: 'env_gemini',
-      label: 'Gemini الأساسي (Secrets)',
-      provider: 'gemini',
-      apiKey: env.GEMINI_API_KEY.trim(),
-      model: 'gemini-4-hydrogen',
+  const seenKeys = new Set<string>();
+
+  const pushUnique = (rec: VaultAiKeyRecord) => {
+    const clean = rec.apiKey.trim();
+    if (!clean || clean.length < 8 || seenKeys.has(clean)) return;
+    seenKeys.add(clean);
+    list.push(rec);
+  };
+
+  // Prioritize free OpenAI-compatible & Groq keys first, and also check Gemini if configured
+  const orderedSpecs: Array<{ envKey: keyof VaultEnvHints; presetId: string }> = [
+    { envKey: 'GROQ_API_KEY', presetId: 'groq' },
+    { envKey: 'OPENROUTER_API_KEY', presetId: 'openrouter' },
+    { envKey: 'CEREBRAS_API_KEY', presetId: 'cerebras' },
+    { envKey: 'SAMBANOVA_API_KEY', presetId: 'sambanova' },
+    { envKey: 'MISTRAL_API_KEY', presetId: 'mistral' },
+    { envKey: 'HUGGINGFACE_API_KEY', presetId: 'huggingface' },
+    { envKey: 'HF_TOKEN', presetId: 'huggingface' },
+    { envKey: 'NVIDIA_API_KEY', presetId: 'nvidia' },
+    { envKey: 'TOGETHER_API_KEY', presetId: 'together' },
+    { envKey: 'FIREWORKS_API_KEY', presetId: 'fireworks' },
+    { envKey: 'DEEPSEEK_API_KEY', presetId: 'deepseek' },
+    { envKey: 'GEMINI_API_KEY', presetId: 'gemini' },
+  ];
+
+  for (const spec of orderedSpecs) {
+    const val = (env[spec.envKey] || '').trim();
+    if (!val) continue;
+    const preset = FREE_AI_PROVIDER_PRESETS.find((p) => p.id === spec.presetId);
+    if (!preset) continue;
+    pushUnique({
+      id: `env_${spec.envKey.toLowerCase()}`,
+      label: `${preset.label} (Secrets)`,
+      provider: preset.provider,
+      apiKey: val,
+      baseUrl: preset.baseUrl,
+      model: preset.chatModel,
       priority: 100,
       enabled: true,
       usageCount: 0,
       lastStatus: 'healthy',
     });
   }
-  if (env.GROQ_API_KEY?.trim()) {
-    list.push({
-      id: 'env_groq',
-      label: 'Groq الأساسي (Secrets)',
-      provider: 'groq',
-      apiKey: env.GROQ_API_KEY.trim(),
-      model: 'llama-3.3-70b-versatile',
-      priority: 100,
+
+  const customKey = (env.OPENAI_COMPATIBLE_API_KEY || env.OPENAI_API_KEY || '').trim();
+  const customBaseRaw = (env.OPENAI_COMPATIBLE_BASE_URL || env.OPENAI_BASE_URL || '').trim();
+  if (customKey && customBaseRaw) {
+    try {
+      const cleanBase = validateCustomAiBaseUrl(customBaseRaw);
+      pushUnique({
+        id: 'env_openai_compatible',
+        label: 'مزود AI مخصص (Secrets)',
+        provider: 'openai_compatible',
+        apiKey: customKey,
+        baseUrl: cleanBase,
+        model: 'gpt-4o-mini',
+        priority: 100,
+        enabled: true,
+        usageCount: 0,
+        lastStatus: 'healthy',
+      });
+    } catch {
+      // ignore invalid URL
+    }
+  }
+
+  // Auto-discover any other free AI API key variables placed in Cloudflare/Host Variables
+  const dynamicRecord = env as Record<string, string | undefined>;
+  for (const [k, rawVal] of Object.entries(dynamicRecord)) {
+    if (typeof rawVal !== 'string') continue;
+    const val = rawVal.trim();
+    if (!val || seenKeys.has(val) || IGNORED_DYNAMIC_ENV_KEYS.has(k.toUpperCase())) continue;
+    const detected = detectFreeAiPresetFromVar(k, val, customBaseRaw || undefined);
+    if (!detected) continue;
+    pushUnique({
+      id: `env_${k.toLowerCase()}`,
+      label: `${detected.label} (Variables)`,
+      provider: detected.provider,
+      apiKey: val,
+      baseUrl: detected.baseUrl,
+      model: detected.model,
+      priority: 105,
       enabled: true,
       usageCount: 0,
-      lastStatus: 'healthy',
+      lastStatus: 'untested',
     });
   }
+
   return list;
+}
+
+export function buildCustomVarAiCandidates(
+  customVariables: VaultCustomVariableRecord[] = [],
+): VaultAiKeyRecord[] {
+  const out: VaultAiKeyRecord[] = [];
+  for (const cv of customVariables) {
+    const baseField = (cv.extraFields || []).find((f) =>
+      /^(BASE_URL|OPENAI_BASE_URL|API_URL|ENDPOINT)$/i.test(f.key.trim()),
+    );
+    const modelField = (cv.extraFields || []).find((f) =>
+      /^(MODEL|AI_MODEL)$/i.test(f.key.trim()),
+    );
+    const detected = detectFreeAiPresetFromVar(cv.name, cv.value, baseField?.value);
+    if (!detected) continue;
+    out.push({
+      id: `var_${cv.id}`,
+      label: `${cv.label || cv.name} (المتغيرات)`,
+      provider: detected.provider,
+      apiKey: cv.value.trim(),
+      baseUrl: detected.baseUrl,
+      model: modelField?.value.trim() || detected.model,
+      priority: 80,
+      enabled: true,
+      usageCount: 0,
+      lastStatus: 'untested',
+    });
+  }
+  return out;
 }
 
 export function buildEnvSupabaseCandidate(env: VaultEnvHints): VaultDatabaseRecord | null {
@@ -665,17 +1013,136 @@ export function resolveOrderedAiKeys(
   vaultKeys: VaultAiKeyRecord[],
   env: VaultEnvHints,
   replacedEnvIds: string[] = [],
+  customVariables: VaultCustomVariableRecord[] = [],
 ): Array<{ record: VaultAiKeyRecord; isVault: boolean }> {
+  const seen = new Set<string>();
+  const merged: Array<{ record: VaultAiKeyRecord; isVault: boolean }> = [];
+
   const vaultMatches = vaultKeys
     .filter((k) => k.enabled && k.provider === requestedProvider)
-    .sort((a, b) => a.priority - b.priority)
-    .map((record) => ({ record, isVault: true }));
+    .sort((a, b) => a.priority - b.priority);
+  for (const record of vaultMatches) {
+    const clean = record.apiKey.trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    merged.push({ record, isVault: true });
+  }
 
-  const envMatches = buildEnvAiCandidates(env)
-    .filter((k) => k.provider === requestedProvider && !replacedEnvIds.includes(k.id))
-    .map((record) => ({ record, isVault: false }));
+  const customMatches = buildCustomVarAiCandidates(customVariables).filter(
+    (k) => k.provider === requestedProvider,
+  );
+  for (const record of customMatches) {
+    const clean = record.apiKey.trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    merged.push({ record, isVault: false });
+  }
 
-  return [...vaultMatches, ...envMatches];
+  const envMatches = buildEnvAiCandidates(env).filter(
+    (k) =>
+      k.provider === requestedProvider &&
+      !replacedEnvIds.includes(k.id) &&
+      !(k.provider === 'gemini' && replacedEnvIds.includes('env_gemini')) &&
+      !(k.provider === 'groq' && replacedEnvIds.includes('env_groq')),
+  );
+  for (const record of envMatches) {
+    const clean = record.apiKey.trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    merged.push({ record, isVault: false });
+  }
+
+  return merged;
+}
+
+export function resolveAllAiCandidatesOrdered(
+  preferredProvider: VaultAiProvider | 'auto',
+  vault: VaultSecretsPayload,
+  env: VaultEnvHints,
+): Array<{ record: VaultAiKeyRecord; isVault: boolean }> {
+  const replaced = vault.replacedEnvIds || [];
+  const customVars = vault.customVariables || [];
+  const groqList = resolveOrderedAiKeys('groq', vault.aiKeys, env, replaced, customVars);
+  const compatList = resolveOrderedAiKeys(
+    'openai_compatible',
+    vault.aiKeys,
+    env,
+    replaced,
+    customVars,
+  );
+  const geminiList = resolveOrderedAiKeys('gemini', vault.aiKeys, env, replaced, customVars);
+
+  let combined: Array<{ record: VaultAiKeyRecord; isVault: boolean }>;
+  if (preferredProvider === 'groq') {
+    combined = [...groqList, ...compatList, ...geminiList];
+  } else if (preferredProvider === 'openai_compatible') {
+    combined = [...compatList, ...groqList, ...geminiList];
+  } else if (preferredProvider === 'gemini') {
+    combined = [...geminiList, ...groqList, ...compatList];
+  } else {
+    // 'auto': prioritize healthy explicit Vault AI keys by priority, then free Groq/OpenAI-Compat, then Gemini
+    combined = [...groqList, ...compatList, ...geminiList].sort((a, b) => {
+      const aErr = a.record.lastStatus === 'error' ? 1 : 0;
+      const bErr = b.record.lastStatus === 'error' ? 1 : 0;
+      if (aErr !== bErr) return aErr - bErr;
+      if (a.isVault !== b.isVault) return a.isVault ? -1 : 1;
+      return a.record.priority - b.record.priority;
+    });
+  }
+
+  const seen = new Set<string>();
+  return combined.filter(({ record }) => {
+    const clean = record.apiKey.trim();
+    if (!clean || seen.has(clean)) return false;
+    seen.add(clean);
+    return true;
+  });
+}
+
+export function inferVisionModelsForRecord(record: VaultAiKeyRecord): string[] {
+  if (record.provider === 'gemini') {
+    return ['gemini-4-hydrogen'];
+  }
+  if (record.provider === 'groq') {
+    return [
+      'meta-llama/llama-4-scout-17b-16e-instruct',
+      'meta-llama/llama-4-maverick-17b-128e-instruct',
+    ];
+  }
+  const base = (record.baseUrl || '').toLowerCase();
+  const explicit = (record.model || '').trim();
+  const models: string[] = [];
+  if (explicit && /vl|vision|pixtral|gemini|gemma-3|llama-4|gpt-4o|claude|omni/i.test(explicit)) {
+    models.push(explicit);
+  }
+  if (base.includes('openrouter.ai')) {
+    models.push('google/gemma-3-27b-it:free', 'qwen/qwen2.5-vl-72b-instruct:free');
+  } else if (base.includes('mistral.ai')) {
+    models.push('pixtral-12b-2409');
+  } else if (base.includes('sambanova.ai')) {
+    models.push('Llama-3.2-11B-Vision-Instruct');
+  } else if (base.includes('huggingface.co')) {
+    models.push('Qwen/Qwen2.5-VL-7B-Instruct');
+  } else if (base.includes('together.xyz')) {
+    models.push('meta-llama/Llama-Vision-Free');
+  } else if (explicit) {
+    models.push(explicit);
+  }
+  return Array.from(new Set(models));
+}
+
+export function extractCleanJsonFromAiText(rawText: string): string {
+  const cleaned = rawText
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim();
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    return cleaned.slice(firstBrace, lastBrace + 1);
+  }
+  return cleaned;
 }
 
 export async function testAiKeyReachability(
@@ -708,6 +1175,25 @@ export async function testAiKeyReachability(
       headers: { Authorization: `Bearer ${record.apiKey}` },
     });
     const latencyMs = Date.now() - started;
+    if (res.status === 404 || res.status === 405) {
+      const fallbackModel =
+        record.model || (record.provider === 'groq' ? 'llama-3.3-70b-versatile' : 'gpt-4o-mini');
+      const ping = await callOpenAiCompatibleChat(
+        record.apiKey,
+        record.provider === 'groq' ? 'groq' : base,
+        fallbackModel,
+        [{ role: 'user', content: 'ping' }],
+        { maxTokens: 4, temperature: 0 },
+      );
+      const pingLatency = Date.now() - started;
+      if (ping.ok) {
+        return { ok: true, status: 'healthy', latencyMs: pingLatency, message: 'المفتاح متصل ويعمل بنجاح.' };
+      }
+      if (ping.status === 429) {
+        return { ok: false, status: 'rate_limited', latencyMs: pingLatency, message: 'تم استنفاد الحصة مؤقتاً (429).' };
+      }
+      return { ok: false, status: 'error', latencyMs: pingLatency, message: ping.error || 'فشل التحقق.' };
+    }
     if (res.status === 429) {
       return { ok: false, status: 'rate_limited', latencyMs, message: 'تم استنفاد الحصة مؤقتاً (429).' };
     }
@@ -725,27 +1211,52 @@ export async function testAiKeyReachability(
   }
 }
 
+export type OpenAiChatContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } };
+
 export async function callOpenAiCompatibleChat(
   apiKey: string,
   baseUrl: string,
   model: string,
-  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
+  messages: Array<{
+    role: 'system' | 'user' | 'assistant';
+    content: string | OpenAiChatContentPart[];
+  }>,
+  options: { temperature?: number; maxTokens?: number; jsonMode?: boolean } = {},
 ): Promise<{ ok: boolean; status: number; reply?: string; error?: string }> {
   const cleanBase =
     baseUrl === 'groq' ? 'https://api.groq.com/openai/v1' : validateCustomAiBaseUrl(baseUrl);
-  const res = await fetch(`${cleanBase}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${apiKey}`,
+  };
+  if (cleanBase.includes('openrouter.ai')) {
+    headers['X-Title'] = 'Eissa Aly Store';
+  }
+
+  const sendReq = async (useJsonMode: boolean) => {
+    const bodyObj: Record<string, unknown> = {
       model,
       messages,
-      temperature: 0.6,
-      max_tokens: 2048,
-    }),
-  });
+      temperature: options.temperature ?? 0.6,
+      max_tokens: options.maxTokens ?? 2048,
+    };
+    if (useJsonMode) {
+      bodyObj.response_format = { type: 'json_object' };
+    }
+    return fetch(`${cleanBase}/chat/completions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(bodyObj),
+    });
+  };
+
+  let res = await sendReq(Boolean(options.jsonMode));
+  if (!res.ok && options.jsonMode && (res.status === 400 || res.status === 422)) {
+    res = await sendReq(false);
+  }
+
   const data = (await res.json().catch(() => ({}))) as {
     choices?: Array<{ message?: { content?: string } }>;
     error?: { message?: string };
@@ -1889,14 +2400,16 @@ export function applyBulkVaultImport(
       continue;
     }
 
-    if (upperKey.startsWith('GEMINI_API_KEY') && val.length >= 8) {
+    const detectedAi = detectFreeAiPresetFromVar(rawKey, val, pendingCustomBaseUrl);
+    if (detectedAi && !upperKey.startsWith('OPENAI_COMPATIBLE_API_KEY')) {
       if (!nextVault.aiKeys.some((k) => k.apiKey === val)) {
         nextVault.aiKeys.push({
           id: createVaultId('aikey'),
-          label: item.label || rawKey,
-          provider: 'gemini',
+          label: item.label || detectedAi.label || rawKey,
+          provider: detectedAi.provider,
           apiKey: val,
-          model: 'gemini-4-hydrogen',
+          baseUrl: detectedAi.baseUrl,
+          model: detectedAi.model,
           priority: nextVault.aiKeys.length + 1,
           enabled: true,
           usageCount: 0,
@@ -1908,33 +2421,8 @@ export function applyBulkVaultImport(
       continue;
     }
 
-    if (upperKey.startsWith('GROQ_API_KEY') && val.length >= 8) {
-      if (!nextVault.aiKeys.some((k) => k.apiKey === val)) {
-        nextVault.aiKeys.push({
-          id: createVaultId('aikey'),
-          label: item.label || rawKey,
-          provider: 'groq',
-          apiKey: val,
-          model: 'llama-3.3-70b-versatile',
-          priority: nextVault.aiKeys.length + 1,
-          enabled: true,
-          usageCount: 0,
-          lastStatus: 'untested',
-        });
-        importedCount++;
-        summary.push(`AI: ${rawKey}`);
-      }
-      continue;
-    }
-
-    if (
-      (upperKey.startsWith('OPENROUTER_API_KEY') ||
-        upperKey.startsWith('OPENAI_COMPATIBLE_API_KEY')) &&
-      val.length >= 8
-    ) {
-      const base =
-        pendingCustomBaseUrl ||
-        (upperKey.startsWith('OPENROUTER') ? 'https://openrouter.ai/api/v1' : '');
+    if (upperKey.startsWith('OPENAI_COMPATIBLE_API_KEY') && val.length >= 8) {
+      const base = pendingCustomBaseUrl;
       if (base && !nextVault.aiKeys.some((k) => k.apiKey === val)) {
         nextVault.aiKeys.push({
           id: createVaultId('aikey'),

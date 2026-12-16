@@ -1,6 +1,8 @@
 import {
+  type AiKeyStatus,
   type CustomerReplyTone,
   type MetaChannelsConfig,
+  type OpenAiChatContentPart,
   type PublicAiKeyView,
   type PublicDatabaseView,
   type StoreInquiryRecord,
@@ -14,6 +16,7 @@ import {
   type VaultSecretsPayload,
   type VaultVariableCategory,
   applyBulkVaultImport,
+  buildCustomVarAiCandidates,
   buildEgyptianCustomerReplyInstruction,
   buildEnvAiCandidates,
   buildEnvSupabaseCandidate,
@@ -25,11 +28,15 @@ import {
   decryptVaultPayload,
   deleteProductFromSupabase,
   encryptVaultPayload,
+  extractCleanJsonFromAiText,
   fetchProductsFromSupabase,
   getAllDatabasesOrdered,
   getMasterKeyMaterial,
+  inferVisionModelsForRecord,
   isValidMetaNumericId,
+  mergeDynamicEnvIntoHints,
   pickWritableSupabaseDatabases,
+  resolveAllAiCandidatesOrdered,
   resolveEffectiveMetaChannels,
   resolveOrderedAiKeys,
   runChannelConnectionTests,
@@ -67,6 +74,20 @@ interface Env {
   };
   GEMINI_API_KEY?: string;
   GROQ_API_KEY?: string;
+  OPENROUTER_API_KEY?: string;
+  CEREBRAS_API_KEY?: string;
+  SAMBANOVA_API_KEY?: string;
+  MISTRAL_API_KEY?: string;
+  HUGGINGFACE_API_KEY?: string;
+  HF_TOKEN?: string;
+  NVIDIA_API_KEY?: string;
+  TOGETHER_API_KEY?: string;
+  FIREWORKS_API_KEY?: string;
+  DEEPSEEK_API_KEY?: string;
+  OPENAI_COMPATIBLE_API_KEY?: string;
+  OPENAI_COMPATIBLE_BASE_URL?: string;
+  OPENAI_BASE_URL?: string;
+  OPENAI_API_KEY?: string;
   ADMIN_PASSWORD?: string;
   SESSION_SECRET?: string;
   VAULT_MASTER_KEY?: string;
@@ -77,6 +98,7 @@ interface Env {
   WHATSAPP_PHONE_NUMBER_ID?: string;
   FACEBOOK_PAGE_ACCESS_TOKEN?: string;
   FACEBOOK_PAGE_ID?: string;
+  [key: string]: unknown;
 }
 
 interface ChatMessageInput {
@@ -97,24 +119,50 @@ const ALLOWED_VOICES = new Set(['Kore', 'Puck', 'Zephyr', 'Fenrir', 'Charon']);
 const ADMIN_TOKEN_TTL_MS = 8 * 60 * 60 * 1000;
 
 let claimedAdminCredential: { saltHex: string; hashHex: string } | null = null;
-let vaultSecrets: VaultSecretsPayload = { aiKeys: [], databases: [], replacedEnvIds: [] };
+let vaultSecrets: VaultSecretsPayload = {
+  aiKeys: [],
+  databases: [],
+  replacedEnvIds: [],
+  customVariables: [],
+};
 let envSupabaseStatus: VaultDatabaseRecord | null = null;
+const ephemeralKeyTelemetry = new Map<
+  string,
+  { usageCount: number; lastStatus: AiKeyStatus; lastError?: string; lastCheckedAt: number }
+>();
 
 function getEnvHints(env: Env): VaultEnvHints {
-  return {
-    GEMINI_API_KEY: env.GEMINI_API_KEY,
-    GROQ_API_KEY: env.GROQ_API_KEY,
-    SUPABASE_URL: env.SUPABASE_URL,
-    SUPABASE_SERVICE_ROLE_KEY: env.SUPABASE_SERVICE_ROLE_KEY,
-    VAULT_MASTER_KEY: env.VAULT_MASTER_KEY,
-    SESSION_SECRET: env.SESSION_SECRET,
-    ADMIN_PASSWORD: env.ADMIN_PASSWORD,
-    META_VERIFY_TOKEN: env.META_VERIFY_TOKEN,
-    WHATSAPP_ACCESS_TOKEN: env.WHATSAPP_ACCESS_TOKEN,
-    WHATSAPP_PHONE_NUMBER_ID: env.WHATSAPP_PHONE_NUMBER_ID,
-    FACEBOOK_PAGE_ACCESS_TOKEN: env.FACEBOOK_PAGE_ACCESS_TOKEN,
-    FACEBOOK_PAGE_ID: env.FACEBOOK_PAGE_ID,
-  };
+  return mergeDynamicEnvIntoHints(
+    {
+      GEMINI_API_KEY: env.GEMINI_API_KEY,
+      GROQ_API_KEY: env.GROQ_API_KEY,
+      OPENROUTER_API_KEY: env.OPENROUTER_API_KEY,
+      CEREBRAS_API_KEY: env.CEREBRAS_API_KEY,
+      SAMBANOVA_API_KEY: env.SAMBANOVA_API_KEY,
+      MISTRAL_API_KEY: env.MISTRAL_API_KEY,
+      HUGGINGFACE_API_KEY: env.HUGGINGFACE_API_KEY,
+      HF_TOKEN: env.HF_TOKEN,
+      NVIDIA_API_KEY: env.NVIDIA_API_KEY,
+      TOGETHER_API_KEY: env.TOGETHER_API_KEY,
+      FIREWORKS_API_KEY: env.FIREWORKS_API_KEY,
+      DEEPSEEK_API_KEY: env.DEEPSEEK_API_KEY,
+      OPENAI_COMPATIBLE_API_KEY: env.OPENAI_COMPATIBLE_API_KEY,
+      OPENAI_COMPATIBLE_BASE_URL: env.OPENAI_COMPATIBLE_BASE_URL,
+      OPENAI_BASE_URL: env.OPENAI_BASE_URL,
+      OPENAI_API_KEY: env.OPENAI_API_KEY,
+      SUPABASE_URL: env.SUPABASE_URL,
+      SUPABASE_SERVICE_ROLE_KEY: env.SUPABASE_SERVICE_ROLE_KEY,
+      VAULT_MASTER_KEY: env.VAULT_MASTER_KEY,
+      SESSION_SECRET: env.SESSION_SECRET,
+      ADMIN_PASSWORD: env.ADMIN_PASSWORD,
+      META_VERIFY_TOKEN: env.META_VERIFY_TOKEN,
+      WHATSAPP_ACCESS_TOKEN: env.WHATSAPP_ACCESS_TOKEN,
+      WHATSAPP_PHONE_NUMBER_ID: env.WHATSAPP_PHONE_NUMBER_ID,
+      FACEBOOK_PAGE_ACCESS_TOKEN: env.FACEBOOK_PAGE_ACCESS_TOKEN,
+      FACEBOOK_PAGE_ID: env.FACEBOOK_PAGE_ID,
+    },
+    env as Record<string, unknown>,
+  );
 }
 
 function getAllTrackedDatabases(env: Env): VaultDatabaseRecord[] {
@@ -142,18 +190,38 @@ function updateAiKeyTelemetry(
   status: 'healthy' | 'rate_limited' | 'error',
   errorMsg?: string,
 ) {
-  if (!isVault) return;
+  if (!isVault) {
+    const prev = ephemeralKeyTelemetry.get(id);
+    ephemeralKeyTelemetry.set(id, {
+      usageCount: status === 'healthy' ? (prev?.usageCount || 0) + 1 : prev?.usageCount || 0,
+      lastStatus: status,
+      lastError: status === 'healthy' ? undefined : errorMsg,
+      lastCheckedAt: Date.now(),
+    });
+    return;
+  }
   vaultSecrets.aiKeys = vaultSecrets.aiKeys.map((k) =>
     k.id === id
       ? {
           ...k,
           usageCount: status === 'healthy' ? k.usageCount + 1 : k.usageCount,
           lastStatus: status,
-          lastError: errorMsg,
+          lastError: status === 'healthy' ? undefined : errorMsg,
           lastCheckedAt: Date.now(),
         }
       : k,
   );
+}
+
+function createAiKeyRequiredError(message: string): Error & { code: string; status: number } {
+  const err = new Error(message) as Error & { code: string; status: number };
+  err.code = 'AI_KEY_REQUIRED';
+  err.status = 503;
+  return err;
+}
+
+function isAiKeyRequiredError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { code?: string }).code === 'AI_KEY_REQUIRED');
 }
 
 function json(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
@@ -413,9 +481,12 @@ async function runGeminiWithFailover(
     vaultSecrets.aiKeys,
     getEnvHints(env),
     vaultSecrets.replacedEnvIds || [],
+    vaultSecrets.customVariables || [],
   );
   if (candidates.length === 0) {
-    throw new Error('مفتاح GEMINI_API_KEY غير مضبوط في أسرار Cloudflare أو خزنة الأدمن.');
+    throw createAiKeyRequiredError(
+      'لم يتم العثور على مفتاح AI صالح. أضف أي مفتاح AI مجاني (مثل Groq أو OpenRouter) أو افحص المفاتيح المتاحة.',
+    );
   }
   let lastError: unknown;
   for (const { record, isVault } of candidates) {
@@ -431,7 +502,219 @@ async function runGeminiWithFailover(
       updateAiKeyTelemetry(record.id, isVault, isQuota ? 'rate_limited' : 'error', msg);
     }
   }
-  throw lastError instanceof Error ? lastError : new Error('تعذر الاتصال بمفاتيح Gemini المتاحة.');
+  throw createAiKeyRequiredError(
+    lastError instanceof Error ? lastError.message : 'تعذر الاتصال بمفاتيح Gemini المتاحة.',
+  );
+}
+
+async function runChatAutoFailover(params: {
+  env: Env;
+  preferredProvider: VaultAiProvider | 'auto';
+  model?: string;
+  messages: Array<{ role: 'user' | 'assistant'; text: string }>;
+  systemInstruction: string;
+}): Promise<{ reply: string; providerUsed: string; modelUsed: string }> {
+  const candidates = resolveAllAiCandidatesOrdered(
+    params.preferredProvider,
+    vaultSecrets,
+    getEnvHints(params.env),
+  );
+  if (candidates.length === 0) {
+    throw createAiKeyRequiredError(
+      'لم يتم العثور على أي مفتاح AI متاح في المتغيرات أو الخزنة. أضف أي مفتاح AI مجاني الآن وسيعمل المتجر فوراً.',
+    );
+  }
+
+  let lastErr = 'تعذر الاتصال بمفاتيح الذكاء الاصطناعي المتاحة.';
+  for (const { record, isVault } of candidates) {
+    if (record.provider === 'gemini') {
+      try {
+        const data = await callGemini(record.apiKey, 'gemini-4-hydrogen', {
+          contents: params.messages.map((m) => ({
+            role: m.role === 'assistant' ? 'model' : 'user',
+            parts: [{ text: m.text }],
+          })),
+          systemInstruction: { parts: [{ text: params.systemInstruction }] },
+        });
+        const reply = extractGeminiText(data);
+        if (reply) {
+          updateAiKeyTelemetry(record.id, isVault, 'healthy');
+          return { reply, providerUsed: record.label, modelUsed: 'gemini-4-hydrogen' };
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const status = (err as { status?: number })?.status;
+        const isQuota = status === 429 || /429|quota|rate.?limit|resource.?exhausted/i.test(msg);
+        lastErr = msg;
+        updateAiKeyTelemetry(record.id, isVault, isQuota ? 'rate_limited' : 'error', msg);
+      }
+      continue;
+    }
+
+    const targetModel =
+      record.provider === 'groq'
+        ? params.model === 'llama-3.1-8b-instant'
+          ? 'llama-3.1-8b-instant'
+          : record.model || 'llama-3.3-70b-versatile'
+        : params.model && params.preferredProvider === 'openai_compatible'
+          ? params.model
+          : record.model || 'gpt-4o-mini';
+
+    const out = await callOpenAiCompatibleChat(
+      record.apiKey,
+      record.provider === 'groq' ? 'groq' : record.baseUrl || '',
+      targetModel,
+      [
+        { role: 'system', content: params.systemInstruction },
+        ...params.messages.map((m) => ({ role: m.role, content: m.text })),
+      ],
+    );
+
+    if (out.ok && out.reply) {
+      updateAiKeyTelemetry(record.id, isVault, 'healthy');
+      return { reply: out.reply, providerUsed: record.label, modelUsed: targetModel };
+    }
+
+    lastErr = out.error || lastErr;
+    updateAiKeyTelemetry(
+      record.id,
+      isVault,
+      out.status === 429 ? 'rate_limited' : 'error',
+      lastErr,
+    );
+  }
+
+  throw createAiKeyRequiredError(
+    `لم ينجح أي من المفاتيح المفحوصة (${candidates.length}). آخر رد: ${lastErr}`,
+  );
+}
+
+interface VisionImageAttachment {
+  mimeType: string;
+  base64: string;
+  caption?: string;
+}
+
+async function runVisionJsonAutoFailover<T = Record<string, unknown>>(params: {
+  env: Env;
+  images: VisionImageAttachment[];
+  prompt: string;
+  systemInstruction?: string;
+  geminiSchema?: Record<string, unknown>;
+  maxTokens?: number;
+}): Promise<{ parsed: T; providerUsed: string; modelUsed: string }> {
+  const candidates = resolveAllAiCandidatesOrdered('auto', vaultSecrets, getEnvHints(params.env));
+  if (candidates.length === 0) {
+    throw createAiKeyRequiredError(
+      'لم يتم العثور على مفتاح AI لتحليل الصور أو الملفات. أضف أي مفتاح AI مجاني (مثل Groq أو OpenRouter أو Mistral أو SambaNova) وسيستكمل التحليل تلقائياً.',
+    );
+  }
+
+  let lastErr = 'لم تنجح أي من المفاتيح الحالية في معالجة الطلب.';
+  let triedVisionCapable = false;
+
+  for (const { record, isVault } of candidates) {
+    if (record.provider === 'gemini') {
+      triedVisionCapable = true;
+      try {
+        const parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
+        for (const img of params.images) {
+          if (img.caption) parts.push({ text: img.caption });
+          parts.push({ inlineData: { mimeType: img.mimeType || 'image/jpeg', data: img.base64 } });
+        }
+        parts.push({ text: params.prompt });
+
+        const body: Record<string, unknown> = {
+          contents: [{ role: 'user', parts }],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            ...(params.geminiSchema ? { responseSchema: params.geminiSchema } : {}),
+          },
+        };
+        if (params.systemInstruction) {
+          body.systemInstruction = { parts: [{ text: params.systemInstruction }] };
+        }
+        const data = await callGemini(record.apiKey, 'gemini-4-hydrogen', body);
+        const parsed = JSON.parse(extractCleanJsonFromAiText(extractGeminiText(data) || '{}')) as T;
+        updateAiKeyTelemetry(record.id, isVault, 'healthy');
+        return { parsed, providerUsed: record.label, modelUsed: 'gemini-4-hydrogen' };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const status = (err as { status?: number })?.status;
+        const isQuota = status === 429 || /429|quota|rate.?limit|resource.?exhausted/i.test(msg);
+        lastErr = msg;
+        updateAiKeyTelemetry(record.id, isVault, isQuota ? 'rate_limited' : 'error', msg);
+      }
+      continue;
+    }
+
+    const base = record.provider === 'groq' ? 'groq' : record.baseUrl || '';
+    if (!base) continue;
+
+    const modelsToTry =
+      params.images.length > 0
+        ? inferVisionModelsForRecord(record)
+        : [record.model || (record.provider === 'groq' ? 'llama-3.3-70b-versatile' : 'gpt-4o-mini')];
+
+    if (modelsToTry.length === 0) continue;
+    triedVisionCapable = true;
+
+    const contentParts: OpenAiChatContentPart[] = [];
+    for (const img of params.images) {
+      if (img.caption) {
+        contentParts.push({ type: 'text', text: img.caption });
+      }
+      contentParts.push({
+        type: 'image_url',
+        image_url: { url: `data:${img.mimeType || 'image/jpeg'};base64,${img.base64}` },
+      });
+    }
+    contentParts.push({ type: 'text', text: params.prompt });
+
+    const sysText =
+      (params.systemInstruction ? `${params.systemInstruction}\n` : '') +
+      'أعد الرد بصيغة كائن JSON صالح فقط بدون أي علامات markdown أو شروحات خارجية.';
+
+    for (const modelName of modelsToTry.slice(0, 2)) {
+      const out = await callOpenAiCompatibleChat(
+        record.apiKey,
+        base,
+        modelName,
+        [
+          { role: 'system', content: sysText },
+          { role: 'user', content: params.images.length > 0 ? contentParts : params.prompt },
+        ],
+        { temperature: 0.2, maxTokens: params.maxTokens || 2500, jsonMode: true },
+      );
+
+      if (out.ok && out.reply) {
+        try {
+          const parsed = JSON.parse(extractCleanJsonFromAiText(out.reply)) as T;
+          updateAiKeyTelemetry(record.id, isVault, 'healthy');
+          return { parsed, providerUsed: record.label, modelUsed: modelName };
+        } catch {
+          lastErr = 'أرجع المزود رداً غير مطابق لصيغة JSON.';
+        }
+      } else {
+        lastErr = out.error || lastErr;
+        if (out.status === 401 || out.status === 403 || out.status === 429) {
+          updateAiKeyTelemetry(
+            record.id,
+            isVault,
+            out.status === 429 ? 'rate_limited' : 'error',
+            lastErr,
+          );
+          break;
+        }
+      }
+    }
+  }
+
+  throw createAiKeyRequiredError(
+    !triedVisionCapable && params.images.length > 0
+      ? 'المفاتيح الحالية لا تدعم تحليل الصور. أضف مفتاحاً مجانياً يدعم الرؤية مثل Groq أو OpenRouter (:free) أو SambaNova أو Mistral.'
+      : `تعذر إكمال التحليل عبر المفاتيح المتاحة (${candidates.length}). أضف مفتاحاً شغالاً أو افحص المفاتيح. (${lastErr})`,
+  );
 }
 
 function extractGeminiText(data: GeminiResponse): string {
@@ -508,14 +791,33 @@ Requirements:
 }
 
 function buildVaultPublicState(env: Env) {
+  const hints = getEnvHints(env);
   const replaced = vaultSecrets.replacedEnvIds || [];
-  const envAi = buildEnvAiCandidates(getEnvHints(env))
-    .filter((k) => !replaced.includes(k.id))
-    .map((k) => toPublicAiKeyView(k, 'env'));
-  const vaultAi = vaultSecrets.aiKeys
-    .slice()
-    .sort((a, b) => a.priority - b.priority)
-    .map((k) => toPublicAiKeyView(k, 'vault'));
+  const applyEphemeral = (rec: VaultAiKeyRecord): VaultAiKeyRecord => {
+    const tel = ephemeralKeyTelemetry.get(rec.id);
+    return tel ? { ...rec, ...tel } : rec;
+  };
+
+  const seenRawKeys = new Set<string>();
+  const vaultAi: PublicAiKeyView[] = [];
+  for (const k of vaultSecrets.aiKeys.slice().sort((a, b) => a.priority - b.priority)) {
+    seenRawKeys.add(k.apiKey.trim());
+    vaultAi.push(toPublicAiKeyView(k, 'vault'));
+  }
+
+  const customVarAi: PublicAiKeyView[] = [];
+  for (const k of buildCustomVarAiCandidates(vaultSecrets.customVariables || [])) {
+    if (seenRawKeys.has(k.apiKey.trim())) continue;
+    seenRawKeys.add(k.apiKey.trim());
+    customVarAi.push(toPublicAiKeyView(applyEphemeral(k), 'vault'));
+  }
+
+  const envAi: PublicAiKeyView[] = [];
+  for (const k of buildEnvAiCandidates(hints).filter((x) => !replaced.includes(x.id))) {
+    if (seenRawKeys.has(k.apiKey.trim())) continue;
+    seenRawKeys.add(k.apiKey.trim());
+    envAi.push(toPublicAiKeyView(applyEphemeral(k), 'env'));
+  }
 
   const trackedDbs = getAllTrackedDatabases(env);
   const databases: PublicDatabaseView[] = trackedDbs.map((db) =>
@@ -524,13 +826,13 @@ function buildVaultPublicState(env: Env) {
   const activeTarget = pickWritableSupabaseDatabases(trackedDbs)[0] || null;
 
   return {
-    aiKeys: [...vaultAi, ...envAi] as PublicAiKeyView[],
+    aiKeys: [...vaultAi, ...customVarAi, ...envAi] as PublicAiKeyView[],
     databases,
     activeWriteTargetId: activeTarget?.id || null,
     orderedDatabaseIds: trackedDbs.map((d) => d.id),
-    metaChannels: toPublicMetaChannelsView(vaultSecrets.metaChannels, getEnvHints(env)),
+    metaChannels: toPublicMetaChannelsView(vaultSecrets.metaChannels, hints),
     customVariables: (vaultSecrets.customVariables || []).map(toPublicCustomVariableView),
-    systemVariables: buildSystemEnvVariablesView(vaultSecrets, getEnvHints(env)),
+    systemVariables: buildSystemEnvVariablesView(vaultSecrets, hints),
   };
 }
 
@@ -541,10 +843,15 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
 
   if (pathname === '/api/providers' && method === 'GET') {
     const replaced = vaultSecrets.replacedEnvIds || [];
-    const hasGemini = resolveOrderedAiKeys('gemini', vaultSecrets.aiKeys, hints, replaced).length > 0;
-    const hasGroq = resolveOrderedAiKeys('groq', vaultSecrets.aiKeys, hints, replaced).length > 0;
+    const customVars = vaultSecrets.customVariables || [];
+    const hasGemini =
+      resolveOrderedAiKeys('gemini', vaultSecrets.aiKeys, hints, replaced, customVars).length > 0;
+    const hasGroq =
+      resolveOrderedAiKeys('groq', vaultSecrets.aiKeys, hints, replaced, customVars).length > 0;
     const hasCustomAi =
-      resolveOrderedAiKeys('openai_compatible', vaultSecrets.aiKeys, hints, replaced).length > 0;
+      resolveOrderedAiKeys('openai_compatible', vaultSecrets.aiKeys, hints, replaced, customVars)
+        .length > 0;
+    const allAi = resolveAllAiCandidatesOrdered('auto', vaultSecrets, hints);
     const hasSupabase = getAllTrackedDatabases(env).length > 0;
 
     const metaEff = resolveEffectiveMetaChannels(vaultSecrets.metaChannels, hints);
@@ -553,6 +860,9 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       geminiConfigured: hasGemini,
       groqConfigured: hasGroq,
       openaiCompatibleConfigured: hasCustomAi,
+      anyAiConfigured: allAi.length > 0,
+      availableKeyCount: allAi.length,
+      workingProviders: Array.from(new Set(allAi.map((c) => c.record.label))).slice(0, 8),
       supabaseConfigured: hasSupabase,
       whatsappWebhookConfigured: Boolean(
         metaEff.whatsappAccessToken && metaEff.whatsappPhoneNumberId,
@@ -839,6 +1149,48 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     }
   }
 
+  if (pathname === '/api/admin/vault/ai-keys/scan-all' && method === 'POST') {
+    const unauthorized = await requireAdmin(request, env);
+    if (unauthorized) return unauthorized;
+    const candidates = resolveAllAiCandidatesOrdered('auto', vaultSecrets, hints);
+    const results = await Promise.all(
+      candidates.map(async ({ record, isVault }) => {
+        const check = await testAiKeyReachability(record);
+        updateAiKeyTelemetry(
+          record.id,
+          isVault,
+          check.ok ? 'healthy' : check.status === 'rate_limited' ? 'rate_limited' : 'error',
+          check.ok ? undefined : check.message,
+        );
+        return {
+          id: record.id,
+          label: record.label,
+          provider: record.provider,
+          ok: check.ok,
+          status: check.status,
+          latencyMs: check.latencyMs,
+          message: check.message,
+        };
+      }),
+    );
+
+    const workingItems = results.filter((r) => r.ok);
+    return json(
+      {
+        ...buildVaultPublicState(env),
+        scanSummary: {
+          total: results.length,
+          working: workingItems.length,
+          failed: results.length - workingItems.length,
+          workingProviders: workingItems.map((r) => r.label),
+          results,
+        },
+      },
+      200,
+      { 'Cache-Control': 'no-store' },
+    );
+  }
+
   const aiKeyActionMatch = pathname.match(/^\/api\/admin\/vault\/ai-keys\/([^/]+)(\/test)?$/);
   if (aiKeyActionMatch) {
     const unauthorized = await requireAdmin(request, env);
@@ -850,6 +1202,10 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       const replaced = vaultSecrets.replacedEnvIds || [];
       const allKeys = [
         ...vaultSecrets.aiKeys.map((k) => ({ k, isVault: true })),
+        ...buildCustomVarAiCandidates(vaultSecrets.customVariables || []).map((k) => ({
+          k,
+          isVault: false,
+        })),
         ...buildEnvAiCandidates(hints)
           .filter((k) => !replaced.includes(k.id))
           .map((k) => ({ k, isVault: false })),
@@ -857,18 +1213,12 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       const match = allKeys.find((item) => item.k.id === keyId);
       if (!match) return json({ error: 'المفتاح غير موجود.' }, 404);
       const check = await testAiKeyReachability(match.k);
-      if (match.isVault) {
-        vaultSecrets.aiKeys = vaultSecrets.aiKeys.map((k) =>
-          k.id === keyId
-            ? {
-                ...k,
-                lastStatus: check.status,
-                lastError: check.ok ? undefined : check.message,
-                lastCheckedAt: Date.now(),
-              }
-            : k,
-        );
-      }
+      updateAiKeyTelemetry(
+        keyId,
+        match.isVault,
+        check.ok ? 'healthy' : check.status === 'rate_limited' ? 'rate_limited' : 'error',
+        check.ok ? undefined : check.message,
+      );
       return json({
         ...buildVaultPublicState(env),
         testResult: {
@@ -1182,94 +1532,38 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
 طلب الأدمن الإضافي: ${taskPrompt.trim() || 'شخّص الخطأ وأنشئ الكود التصحيحي المناسب فوراً.'}`;
 
     try {
-      const data = await runGeminiWithFailover(env, 'gemini-4-hydrogen', {
-        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-        systemInstruction: { parts: [{ text: systemPrompt }] },
-        generationConfig: {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: 'OBJECT',
-            properties: {
-              diagnosis: { type: 'STRING' },
-              fixSteps: { type: 'ARRAY', items: { type: 'STRING' } },
-              generatedCode: { type: 'STRING' },
-              codeLanguage: { type: 'STRING' },
-              suggestedAction: { type: 'STRING' },
-            },
-          },
-        },
-      });
-      const parsed = JSON.parse(extractGeminiText(data) || '{}') as {
+      const { parsed, providerUsed } = await runVisionJsonAutoFailover<{
         diagnosis?: string;
         fixSteps?: string[];
         generatedCode?: string;
         codeLanguage?: string;
         suggestedAction?: string;
-      };
+      }>({
+        env,
+        images: [],
+        prompt: userPrompt,
+        systemInstruction: systemPrompt,
+        geminiSchema: {
+          type: 'OBJECT',
+          properties: {
+            diagnosis: { type: 'STRING' },
+            fixSteps: { type: 'ARRAY', items: { type: 'STRING' } },
+            generatedCode: { type: 'STRING' },
+            codeLanguage: { type: 'STRING' },
+            suggestedAction: { type: 'STRING' },
+          },
+        },
+      });
       return json({
         diagnosis: parsed.diagnosis || 'تم تحليل الحالة بنجاح.',
         fixSteps: Array.isArray(parsed.fixSteps) ? parsed.fixSteps : [],
         generatedCode: parsed.generatedCode || '',
         codeLanguage: parsed.codeLanguage || 'sql',
         suggestedAction: parsed.suggestedAction || 'run_sql',
-        engine: 'gemini',
+        engine: providerUsed,
       });
     } catch {
-      // Fallback to Groq below
-    }
-
-    const groqCandidates = resolveOrderedAiKeys(
-      'groq',
-      vaultSecrets.aiKeys,
-      hints,
-      vaultSecrets.replacedEnvIds || [],
-    );
-    for (const { record, isVault } of groqCandidates) {
-      const out = await callOpenAiCompatibleChat(
-        record.apiKey,
-        'groq',
-        record.model || 'llama-3.3-70b-versatile',
-        [
-          {
-            role: 'system',
-            content: `${systemPrompt}\nأعد JSON صالحاً فقط بدون markdown backticks.`,
-          },
-          { role: 'user', content: userPrompt },
-        ],
-      );
-      if (out.ok && out.reply) {
-        updateAiKeyTelemetry(record.id, isVault, 'healthy');
-        try {
-          const clean = out.reply
-            .replace(/^```json\s*/i, '')
-            .replace(/```$/i, '')
-            .trim();
-          const parsed = JSON.parse(clean) as {
-            diagnosis?: string;
-            fixSteps?: string[];
-            generatedCode?: string;
-            codeLanguage?: string;
-            suggestedAction?: string;
-          };
-          return json({
-            diagnosis: parsed.diagnosis || out.reply,
-            fixSteps: Array.isArray(parsed.fixSteps) ? parsed.fixSteps : [],
-            generatedCode: parsed.generatedCode || '',
-            codeLanguage: parsed.codeLanguage || 'sql',
-            suggestedAction: parsed.suggestedAction || 'run_sql',
-            engine: 'groq',
-          });
-        } catch {
-          return json({
-            diagnosis: out.reply,
-            fixSteps: [],
-            generatedCode: '',
-            codeLanguage: 'sql',
-            suggestedAction: 'run_sql',
-            engine: 'groq',
-          });
-        }
-      }
+      // Deterministic built-in fallback below
     }
 
     const lowerErr = `${errorText} ${taskPrompt}`.toLowerCase();
@@ -1675,10 +1969,10 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
 
   if (pathname === '/api/chat' && method === 'POST') {
     try {
-      const { messages, provider = 'gemini', model, systemPrompt, catalog = [] } =
+      const { messages, provider = 'auto', model, systemPrompt, catalog = [] } =
         (await request.json()) as {
           messages?: ChatMessageInput[];
-          provider?: VaultAiProvider;
+          provider?: VaultAiProvider | 'auto';
           model?: string;
           systemPrompt?: string;
           catalog?: CatalogSummaryItem[];
@@ -1717,81 +2011,20 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
           'أنت المساعد الذكي لمتجر "عيسى علي · Eissa Aly". أسلوبك ذكي ومريح، بلهجة مصرية دافئة ومحبّة، ومليئة بروح التعاون والاهتمام الصادق، مع استخدام رموز تعبر عن الراحة والتعاون (🤍 🤝 🌿 ✨ ☕ 😊) بشكل لطيف ومتوازن.') +
         catalogContext;
 
-      if (provider === 'groq' || provider === 'openai_compatible') {
-        const candidates = resolveOrderedAiKeys(
-          provider,
-          vaultSecrets.aiKeys,
-          hints,
-          vaultSecrets.replacedEnvIds || [],
-        );
-        if (candidates.length === 0) {
-          return json(
-            {
-              error:
-                provider === 'groq'
-                  ? 'لا يوجد مفتاح Groq مضاف حالياً. أضفه من لوحة الأدمن > المفاتيح وقواعد البيانات أو من أسرار Cloudflare.'
-                  : 'لا يوجد مزود AI إضافي مضاف في خزنة الأدمن.',
-              code: 'GROQ_KEY_MISSING',
-            },
-            400,
-          );
-        }
-
-        let lastErr = 'تعذر الاتصال بمزود الذكاء الاصطناعي.';
-        for (const { record, isVault } of candidates) {
-          const targetModel =
-            provider === 'groq'
-              ? model === 'llama-3.1-8b-instant'
-                ? 'llama-3.1-8b-instant'
-                : record.model || 'llama-3.3-70b-versatile'
-              : model || record.model || 'gpt-4o-mini';
-
-          const out = await callOpenAiCompatibleChat(
-            record.apiKey,
-            provider === 'groq' ? 'groq' : record.baseUrl || '',
-            targetModel,
-            [
-              { role: 'system', content: defaultSystem },
-              ...trimmedMessages.map((m) => ({ role: m.role, content: m.text })),
-            ],
-          );
-
-          if (out.ok && out.reply) {
-            updateAiKeyTelemetry(record.id, isVault, 'healthy');
-            return json({ reply: out.reply, providerUsed: provider, modelUsed: targetModel });
-          }
-
-          lastErr = out.error || lastErr;
-          updateAiKeyTelemetry(
-            record.id,
-            isVault,
-            out.status === 429 ? 'rate_limited' : 'error',
-            lastErr,
-          );
-        }
-
-        return json({ error: lastErr }, 502);
-      }
-
-      const geminiContents = trimmedMessages.map((m) => ({
-        role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: m.text }],
-      }));
-
-      const data = await runGeminiWithFailover(env, 'gemini-4-hydrogen', {
-        contents: geminiContents,
-        systemInstruction: { parts: [{ text: defaultSystem }] },
+      const out = await runChatAutoFailover({
+        env,
+        preferredProvider: provider,
+        model,
+        messages: trimmedMessages,
+        systemInstruction: defaultSystem,
       });
-      const reply = extractGeminiText(data);
-      if (!reply) {
-        return json({ error: 'لم يتم استلام رد نصي من Gemini.' }, 502);
-      }
-      return json({ reply, providerUsed: 'gemini', modelUsed: 'gemini-4-hydrogen' });
+      return json(out);
     } catch (err) {
-      return json(
-        { error: err instanceof Error ? err.message : 'حدث خطأ غير متوقع في المحادثة.' },
-        500,
-      );
+      const message = err instanceof Error ? err.message : 'حدث خطأ غير متوقع في المحادثة.';
+      if (isAiKeyRequiredError(err)) {
+        return json({ error: message, code: 'AI_KEY_REQUIRED', needKey: true }, 503);
+      }
+      return json({ error: message }, 500);
     }
   }
 
@@ -1820,62 +2053,80 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
         return json({ error: 'يرجى إرفاق صورة أو ملف أو فيديو أو صوت.' }, 400);
       }
 
-      const parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
-      if (mediaBase64 && mimeType) {
-        parts.push({ inlineData: { mimeType, data: mediaBase64 } });
-      }
+      const isImageMedia = Boolean(mediaBase64 && mimeType && mimeType.startsWith('image/'));
+      const images: VisionImageAttachment[] = isImageMedia
+        ? [{ mimeType: mimeType!, base64: stripDataUrlPrefix(mediaBase64!) }]
+        : [];
 
-      parts.push({
-        text: `أنت خبير تنظيم وإدارة متاجر إلكترونية. حلّل الملف المرفق (${fileName}) واستخرج منه منتجات منظمة وجاهزة للعرض في المتجر باللغة العربية.
+      const instruction = `أنت خبير تنظيم وإدارة متاجر إلكترونية. حلّل الملف المرفق (${fileName}) واستخرج منه منتجات منظمة وجاهزة للعرض في المتجر باللغة العربية.
 ${textContent ? `\nمحتوى الملف النصي:\n${textContent.slice(0, 24000)}\n` : ''}
 ${prompt ? `\nملاحظة التاجر: ${prompt}\n` : ''}
 العملة الافتراضية للمتجر: ${currency}.
-أعد النتيجة بصيغة JSON مطابقة للمخطط:
-- summary: ملخص واضح بالعربية لما تم فهمه من الملف أو الفيديو أو الصوت أو الصورة، مع توصيات تنظيمية مختصرة.
-- products: مصفوفة بالمنتجات المستخرجة (على الأقل منتج واحد إذا كان الملف يصف منتجاً أو يحتوي كتالوج منتجات، وبحد أقصى 12 منتجاً). تأكد من وضع أسعار رقمية منطقية وفئات عربية واضحة مثل (إلكترونيات، أزياء، إكسسوارات، عطور ومنزل، عناية شخصية).`,
-      });
+أعد النتيجة بصيغة JSON فقط تحتوي على الحقول:
+- summary: ملخص واضح بالعربية لما تم فهمه من الملف أو الصورة، مع توصيات تنظيمية مختصرة.
+- products: مصفوفة بالمنتجات المستخرجة (بحد أقصى 12 منتجاً)، كل عنصر يحتوي: name, category, price (رقم), stock (رقم صحيح), sku, description.`;
 
-      const data = await runGeminiWithFailover(env, 'gemini-4-hydrogen', {
-        contents: [{ role: 'user', parts }],
-        generationConfig: {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: 'OBJECT',
-            properties: {
-              summary: { type: 'STRING' },
-              products: {
-                type: 'ARRAY',
-                items: {
-                  type: 'OBJECT',
-                  properties: {
-                    name: { type: 'STRING' },
-                    category: { type: 'STRING' },
-                    price: { type: 'NUMBER' },
-                    stock: { type: 'INTEGER' },
-                    sku: { type: 'STRING' },
-                    description: { type: 'STRING' },
-                  },
-                },
+      const geminiSchema = {
+        type: 'OBJECT',
+        properties: {
+          summary: { type: 'STRING' },
+          products: {
+            type: 'ARRAY',
+            items: {
+              type: 'OBJECT',
+              properties: {
+                name: { type: 'STRING' },
+                category: { type: 'STRING' },
+                price: { type: 'NUMBER' },
+                stock: { type: 'INTEGER' },
+                sku: { type: 'STRING' },
+                description: { type: 'STRING' },
               },
             },
           },
         },
-      });
-
-      const parsed = JSON.parse(extractGeminiText(data) || '{}') as {
-        summary?: string;
-        products?: unknown[];
       };
+
+      let parsed: { summary?: string; products?: unknown[] } = {};
+      let providerUsed = '';
+
+      if (mediaBase64 && mimeType && !isImageMedia) {
+        const data = await runGeminiWithFailover(env, 'gemini-4-hydrogen', {
+          contents: [
+            {
+              role: 'user',
+              parts: [{ inlineData: { mimeType, data: mediaBase64 } }, { text: instruction }],
+            },
+          ],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            responseSchema: geminiSchema,
+          },
+        });
+        parsed = JSON.parse(extractCleanJsonFromAiText(extractGeminiText(data) || '{}')) as typeof parsed;
+        providerUsed = 'Gemini';
+      } else {
+        const result = await runVisionJsonAutoFailover<typeof parsed>({
+          env,
+          images,
+          prompt: instruction,
+          geminiSchema,
+        });
+        parsed = result.parsed;
+        providerUsed = result.providerUsed;
+      }
 
       return json({
         summary: parsed.summary || 'تم تحليل الملف بنجاح.',
         products: Array.isArray(parsed.products) ? parsed.products : [],
+        providerUsed,
       });
     } catch (err) {
-      return json(
-        { error: err instanceof Error ? err.message : 'تعذر تحليل الملف المرفق.' },
-        500,
-      );
+      const message = err instanceof Error ? err.message : 'تعذر تحليل الملف المرفق.';
+      if (isAiKeyRequiredError(err)) {
+        return json({ error: message, code: 'AI_KEY_REQUIRED', needKey: true }, 503);
+      }
+      return json({ error: message }, 500);
     }
   }
 
@@ -1891,58 +2142,45 @@ ${prompt ? `\nملاحظة التاجر: ${prompt}\n` : ''}
       if (!Array.isArray(frames) || frames.length === 0) {
         return json({ error: 'يرجى إرسال لقطات من الفيديو لتحليلها.' }, 400);
       }
-      const batch = frames.slice(0, 16);
-      const parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
-      for (const frame of batch) {
-        const cleanB64 = stripDataUrlPrefix(frame.base64 || '');
-        if (!cleanB64) continue;
-        parts.push({ text: `Frame frameId="${frame.id}" index=${frame.index} time="${frame.timestampLabel}":` });
-        parts.push({ inlineData: { mimeType: frame.mimeType || 'image/jpeg', data: cleanB64 } });
-      }
-      if (parts.length === 0) {
+      const batch = frames
+        .slice(0, 16)
+        .filter((f) => Boolean(stripDataUrlPrefix(f.base64 || '')));
+      if (batch.length === 0) {
         return json({ error: 'لم يتم العثور على صور صالحة داخل لقطات الفيديو.' }, 400);
       }
-      parts.push({ text: buildVideoCodesPrompt(batch, userNotes, currency) });
 
-      const data = await runGeminiWithFailover(env, 'gemini-4-hydrogen', {
-        contents: [{ role: 'user', parts }],
-        generationConfig: {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: 'OBJECT',
-            properties: {
-              results: {
-                type: 'ARRAY',
-                items: {
-                  type: 'OBJECT',
-                  properties: {
-                    frameId: { type: 'STRING' },
-                    index: { type: 'INTEGER' },
-                    timestampLabel: { type: 'STRING' },
-                    hasProductCode: { type: 'BOOLEAN' },
-                    codes: { type: 'ARRAY', items: { type: 'STRING' } },
-                    productName: { type: 'STRING' },
-                    category: { type: 'STRING' },
-                    detectedPrice: { type: 'NUMBER' },
-                    description: { type: 'STRING' },
-                    codeLocation: { type: 'STRING' },
-                    confidence: { type: 'STRING' },
-                  },
-                },
-              },
-            },
-          },
-        },
-      });
-      const parsed = JSON.parse(extractGeminiText(data) || '{}') as {
-        results?: AnalyzedVideoFrameResult[];
-      };
-      return json({ results: Array.isArray(parsed.results) ? parsed.results : [] });
+      const chunkSize = 4;
+      const mergedResults: AnalyzedVideoFrameResult[] = [];
+      let lastProviderUsed = '';
+
+      for (let i = 0; i < batch.length; i += chunkSize) {
+        const chunk = batch.slice(i, i + chunkSize);
+        const images: VisionImageAttachment[] = chunk.map((frame) => ({
+          mimeType: frame.mimeType || 'image/jpeg',
+          base64: stripDataUrlPrefix(frame.base64 || ''),
+          caption: `Frame frameId="${frame.id}" index=${frame.index} time="${frame.timestampLabel}":`,
+        }));
+        const { parsed, providerUsed } = await runVisionJsonAutoFailover<{
+          results?: AnalyzedVideoFrameResult[];
+        }>({
+          env,
+          images,
+          prompt: buildVideoCodesPrompt(chunk, userNotes, currency),
+          maxTokens: 2800,
+        });
+        lastProviderUsed = providerUsed;
+        if (Array.isArray(parsed.results)) {
+          mergedResults.push(...parsed.results);
+        }
+      }
+
+      return json({ results: mergedResults, providerUsed: lastProviderUsed });
     } catch (err) {
-      return json(
-        { error: err instanceof Error ? err.message : 'تعذر تحليل لقطات الفيديو.' },
-        500,
-      );
+      const message = err instanceof Error ? err.message : 'تعذر تحليل لقطات الفيديو.';
+      if (isAiKeyRequiredError(err)) {
+        return json({ error: message, code: 'AI_KEY_REQUIRED', needKey: true }, 503);
+      }
+      return json({ error: message }, 500);
     }
   }
 
@@ -1958,56 +2196,45 @@ ${prompt ? `\nملاحظة التاجر: ${prompt}\n` : ''}
       if (!Array.isArray(images) || images.length === 0) {
         return json({ error: 'يرجى رفع صورة واحدة على الأقل.' }, 400);
       }
-      const batch = images.slice(0, 12);
-      const parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
-      for (const img of batch) {
-        const cleanB64 = stripDataUrlPrefix(img.base64 || '');
-        if (!cleanB64) continue;
-        parts.push({ text: `Photo imageId="${img.id}" fileName="${img.fileName}":` });
-        parts.push({ inlineData: { mimeType: img.mimeType || 'image/jpeg', data: cleanB64 } });
-      }
-      if (parts.length === 0) {
+      const batch = images
+        .slice(0, 12)
+        .filter((img) => Boolean(stripDataUrlPrefix(img.base64 || '')));
+      if (batch.length === 0) {
         return json({ error: 'الصور المرفوعة غير صالحة.' }, 400);
       }
-      parts.push({ text: buildImageCodesPrompt(batch, userNotes, currency) });
 
-      const data = await runGeminiWithFailover(env, 'gemini-4-hydrogen', {
-        contents: [{ role: 'user', parts }],
-        generationConfig: {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: 'OBJECT',
-            properties: {
-              results: {
-                type: 'ARRAY',
-                items: {
-                  type: 'OBJECT',
-                  properties: {
-                    imageId: { type: 'STRING' },
-                    fileName: { type: 'STRING' },
-                    codes: { type: 'ARRAY', items: { type: 'STRING' } },
-                    productName: { type: 'STRING' },
-                    category: { type: 'STRING' },
-                    detectedPrice: { type: 'NUMBER' },
-                    visualSignature: { type: 'STRING' },
-                    description: { type: 'STRING' },
-                    confidence: { type: 'STRING' },
-                  },
-                },
-              },
-            },
-          },
-        },
-      });
-      const parsed = JSON.parse(extractGeminiText(data) || '{}') as {
-        results?: AnalyzedImageCodeResult[];
-      };
-      return json({ results: Array.isArray(parsed.results) ? parsed.results : [] });
+      const chunkSize = 4;
+      const mergedResults: AnalyzedImageCodeResult[] = [];
+      let lastProviderUsed = '';
+
+      for (let i = 0; i < batch.length; i += chunkSize) {
+        const chunk = batch.slice(i, i + chunkSize);
+        const attachments: VisionImageAttachment[] = chunk.map((img) => ({
+          mimeType: img.mimeType || 'image/jpeg',
+          base64: stripDataUrlPrefix(img.base64 || ''),
+          caption: `Photo imageId="${img.id}" fileName="${img.fileName}":`,
+        }));
+        const { parsed, providerUsed } = await runVisionJsonAutoFailover<{
+          results?: AnalyzedImageCodeResult[];
+        }>({
+          env,
+          images: attachments,
+          prompt: buildImageCodesPrompt(chunk, userNotes, currency),
+          maxTokens: 2800,
+        });
+        lastProviderUsed = providerUsed;
+        if (Array.isArray(parsed.results)) {
+          mergedResults.push(...parsed.results);
+        }
+      }
+
+      return json({ results: mergedResults, providerUsed: lastProviderUsed });
     } catch (err) {
-      return json(
-        { error: err instanceof Error ? err.message : 'تعذر قراءة أكواد الصور المرفوعة.' },
-        500,
-      );
+      const message = err instanceof Error ? err.message : 'تعذر قراءة أكواد الصور المرفوعة.';
+      if (isAiKeyRequiredError(err)) {
+        return json({ error: message, code: 'AI_KEY_REQUIRED', needKey: true }, 503);
+      }
+      return json({ error: message }, 500);
     }
   }
 
@@ -2032,61 +2259,40 @@ ${prompt ? `\nملاحظة التاجر: ${prompt}\n` : ''}
       }
 
       const preMatches = buildCodePreMatches(videoFrames, uploadedImages);
-      const parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
-      for (const vf of videoFrames.slice(0, 10)) {
+      const attachments: VisionImageAttachment[] = [];
+      for (const vf of videoFrames.slice(0, 2)) {
         const clean = vf.base64 ? stripDataUrlPrefix(vf.base64) : '';
         if (clean) {
-          parts.push({ text: `VideoFrame videoFrameId="${vf.id}" (${vf.timestampLabel})` });
-          parts.push({ inlineData: { mimeType: vf.mimeType || 'image/jpeg', data: clean } });
+          attachments.push({
+            mimeType: vf.mimeType || 'image/jpeg',
+            base64: clean,
+            caption: `VideoFrame videoFrameId="${vf.id}" (${vf.timestampLabel})`,
+          });
         }
       }
-      for (const img of uploadedImages.slice(0, 10)) {
+      for (const img of uploadedImages.slice(0, 3)) {
         const clean = img.base64 ? stripDataUrlPrefix(img.base64) : '';
         if (clean) {
-          parts.push({ text: `UploadedPhoto imageId="${img.id}" (${img.fileName})` });
-          parts.push({ inlineData: { mimeType: img.mimeType || 'image/jpeg', data: clean } });
+          attachments.push({
+            mimeType: img.mimeType || 'image/jpeg',
+            base64: clean,
+            caption: `UploadedPhoto imageId="${img.id}" (${img.fileName})`,
+          });
         }
       }
-      parts.push({ text: buildMatchPrompt(videoFrames, uploadedImages, preMatches, userNotes) });
 
-      const data = await runGeminiWithFailover(env, 'gemini-4-hydrogen', {
-        contents: [{ role: 'user', parts }],
-        generationConfig: {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: 'OBJECT',
-            properties: {
-              summary: { type: 'STRING' },
-              matches: {
-                type: 'ARRAY',
-                items: {
-                  type: 'OBJECT',
-                  properties: {
-                    videoFrameId: { type: 'STRING' },
-                    imageId: { type: 'STRING' },
-                    matchedCode: { type: 'STRING' },
-                    matchType: { type: 'STRING' },
-                    confidence: { type: 'STRING' },
-                    reason: { type: 'STRING' },
-                    suggestedName: { type: 'STRING' },
-                    suggestedCategory: { type: 'STRING' },
-                    suggestedPrice: { type: 'NUMBER' },
-                    suggestedDescription: { type: 'STRING' },
-                  },
-                },
-              },
-              unmatchedImageIds: { type: 'ARRAY', items: { type: 'STRING' } },
-              unmatchedVideoFrameIds: { type: 'ARRAY', items: { type: 'STRING' } },
-            },
-          },
-        },
-      });
-      const parsed = JSON.parse(extractGeminiText(data) || '{}') as {
+      const { parsed, providerUsed } = await runVisionJsonAutoFailover<{
         summary?: string;
         matches?: VideoImageMatchItem[];
         unmatchedImageIds?: string[];
         unmatchedVideoFrameIds?: string[];
-      };
+      }>({
+        env,
+        images: attachments,
+        prompt: buildMatchPrompt(videoFrames, uploadedImages, preMatches, userNotes),
+        maxTokens: 3200,
+      });
+
       return json({
         summary: parsed.summary || 'اكتملت عملية المطابقة بين الفيديو والصور.',
         matches: Array.isArray(parsed.matches) ? parsed.matches : [],
@@ -2094,12 +2300,14 @@ ${prompt ? `\nملاحظة التاجر: ${prompt}\n` : ''}
         unmatchedVideoFrameIds: Array.isArray(parsed.unmatchedVideoFrameIds)
           ? parsed.unmatchedVideoFrameIds
           : [],
+        providerUsed,
       });
     } catch (err) {
-      return json(
-        { error: err instanceof Error ? err.message : 'تعذر مطابقة الصور مع الفيديو.' },
-        500,
-      );
+      const message = err instanceof Error ? err.message : 'تعذر مطابقة الصور مع الفيديو.';
+      if (isAiKeyRequiredError(err)) {
+        return json({ error: message, code: 'AI_KEY_REQUIRED', needKey: true }, 503);
+      }
+      return json({ error: message }, 500);
     }
   }
 
@@ -2132,14 +2340,16 @@ ${prompt ? `\nملاحظة التاجر: ${prompt}\n` : ''}
         )
         .join('\n');
 
-      const data = await runGeminiWithFailover(env, 'gemini-4-hydrogen', {
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              { inlineData: { mimeType, data: imageBase64 } },
-              {
-                text: `انظر بدقة إلى هذه الصورة وقارنها بقائمة المنتجات المتوفرة فعلياً في المتجر أدناه:
+      const cleanImage = stripDataUrlPrefix(imageBase64);
+      const { parsed, providerUsed } = await runVisionJsonAutoFailover<{
+        found?: boolean;
+        detectedItem?: string;
+        analysis?: string;
+        matchedIds?: string[];
+      }>({
+        env,
+        images: [{ mimeType, base64: cleanImage }],
+        prompt: `انظر بدقة إلى هذه الصورة وقارنها بقائمة المنتجات المتوفرة فعلياً في المتجر أدناه:
 ${catalogList}
 
 قواعد صارمة للنتيجة:
@@ -2151,33 +2361,19 @@ ${catalogList}
 - detectedItem: اسم موجز بالعربية لما يظهر في الصورة.
 - analysis: نتيجة البحث بالعربية بوضوح.
 - matchedIds: مصفوفة بمعرفات المنتجات المطابقة (IDs فقط، بحد أقصى 4، أو [] عند عدم التطابق).`,
-              },
-            ],
-          },
-        ],
-        generationConfig: {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: 'OBJECT',
-            properties: {
-              found: { type: 'BOOLEAN' },
-              detectedItem: { type: 'STRING' },
-              analysis: { type: 'STRING' },
-              matchedIds: {
-                type: 'ARRAY',
-                items: { type: 'STRING' },
-              },
+        geminiSchema: {
+          type: 'OBJECT',
+          properties: {
+            found: { type: 'BOOLEAN' },
+            detectedItem: { type: 'STRING' },
+            analysis: { type: 'STRING' },
+            matchedIds: {
+              type: 'ARRAY',
+              items: { type: 'STRING' },
             },
           },
         },
       });
-
-      const parsed = JSON.parse(extractGeminiText(data) || '{}') as {
-        found?: boolean;
-        detectedItem?: string;
-        analysis?: string;
-        matchedIds?: string[];
-      };
 
       const validIdSet = new Set(catalog.map((p) => p.id));
       const matchedIds = Array.isArray(parsed.matchedIds)
@@ -2192,12 +2388,14 @@ ${catalogList}
           ? parsed.analysis || 'تم العثور على منتجات مطابقة في المتجر.'
           : parsed.analysis || 'هذا المنتج غير موجود في المتجر حالياً.',
         matchedIds,
+        providerUsed,
       });
     } catch (err) {
-      return json(
-        { error: err instanceof Error ? err.message : 'تعذر إجراء البحث بالصورة.' },
-        500,
-      );
+      const message = err instanceof Error ? err.message : 'تعذر إجراء البحث بالصورة.';
+      if (isAiKeyRequiredError(err)) {
+        return json({ error: message, code: 'AI_KEY_REQUIRED', needKey: true }, 503);
+      }
+      return json({ error: message }, 500);
     }
   }
 
@@ -2208,7 +2406,7 @@ ${catalogList}
     storeName: string;
     currency: string;
     catalog: CatalogSummaryItem[];
-    provider: VaultAiProvider;
+    provider: VaultAiProvider | 'auto';
     tone?: CustomerReplyTone;
   }): Promise<{ reply: string; providerUsed: string }> {
     const catalogText =
@@ -2230,67 +2428,13 @@ ${catalogList}
       tone: params.tone || 'egyptian_warm',
     });
 
-    const tryProviders: VaultAiProvider[] =
-      params.provider === 'groq'
-        ? ['groq', 'gemini', 'openai_compatible']
-        : params.provider === 'openai_compatible'
-          ? ['openai_compatible', 'groq', 'gemini']
-          : ['gemini', 'groq', 'openai_compatible'];
-
-    let lastErr: unknown = null;
-    for (const p of tryProviders) {
-      if (p === 'groq' || p === 'openai_compatible') {
-        const candidates = resolveOrderedAiKeys(
-          p,
-          vaultSecrets.aiKeys,
-          hints,
-          vaultSecrets.replacedEnvIds || [],
-        );
-        for (const { record, isVault } of candidates) {
-          const modelName =
-            p === 'groq'
-              ? record.model || 'llama-3.3-70b-versatile'
-              : record.model || 'gpt-4o-mini';
-          const out = await callOpenAiCompatibleChat(
-            record.apiKey,
-            p === 'groq' ? 'groq' : record.baseUrl || '',
-            modelName,
-            [
-              { role: 'system', content: systemInstruction },
-              { role: 'user', content: params.customerMessage.trim() },
-            ],
-          );
-          if (out.ok && out.reply) {
-            updateAiKeyTelemetry(record.id, isVault, 'healthy');
-            return { reply: out.reply, providerUsed: p };
-          }
-          lastErr = out.error;
-          updateAiKeyTelemetry(
-            record.id,
-            isVault,
-            out.status === 429 ? 'rate_limited' : 'error',
-            out.error,
-          );
-        }
-      } else {
-        try {
-          const data = await runGeminiWithFailover(env, 'gemini-4-hydrogen', {
-            contents: [{ role: 'user', parts: [{ text: params.customerMessage.trim() }] }],
-            systemInstruction: { parts: [{ text: systemInstruction }] },
-          });
-          const reply = extractGeminiText(data);
-          if (reply) {
-            return { reply, providerUsed: 'gemini' };
-          }
-        } catch (err) {
-          lastErr = err;
-        }
-      }
-    }
-
-    throw lastErr instanceof Error
-      ? lastErr
-      : new Error(typeof lastErr === 'string' ? lastErr : 'تعذر صياغة رد خدمة العملاء.');
+    const result = await runChatAutoFailover({
+      env,
+      preferredProvider: params.provider,
+      messages: [{ role: 'user', text: params.customerMessage.trim() }],
+      systemInstruction,
+    });
+    return { reply: result.reply, providerUsed: result.providerUsed };
   }
 
   if (pathname === '/api/store/customer-reply' && method === 'POST') {
@@ -2305,7 +2449,7 @@ ${catalogList}
         storeName = 'عيسى علي · Eissa Aly',
         currency = 'EGP',
         catalog = [],
-        provider = 'gemini',
+        provider = 'auto',
         tone = 'egyptian_warm',
       } = (await request.json()) as {
         customerMessage?: string;
@@ -2314,7 +2458,7 @@ ${catalogList}
         storeName?: string;
         currency?: string;
         catalog?: CatalogSummaryItem[];
-        provider?: VaultAiProvider;
+        provider?: VaultAiProvider | 'auto';
         tone?: CustomerReplyTone;
       };
 
@@ -2335,10 +2479,11 @@ ${catalogList}
 
       return json(result);
     } catch (err) {
-      return json(
-        { error: err instanceof Error ? err.message : 'تعذر صياغة رد خدمة العملاء.' },
-        500,
-      );
+      const message = err instanceof Error ? err.message : 'تعذر صياغة رد خدمة العملاء.';
+      if (isAiKeyRequiredError(err)) {
+        return json({ error: message, code: 'AI_KEY_REQUIRED', needKey: true }, 503);
+      }
+      return json({ error: message }, 500);
     }
   }
 
@@ -2353,7 +2498,7 @@ ${catalogList}
         storeName = 'عيسى علي · Eissa Aly',
         currency = 'EGP',
         catalog = [],
-        provider = 'gemini',
+        provider = 'auto',
         tone = 'egyptian_warm',
       } = (await request.json()) as {
         channel?: 'whatsapp' | 'facebook';
@@ -2362,7 +2507,7 @@ ${catalogList}
         storeName?: string;
         currency?: string;
         catalog?: CatalogSummaryItem[];
-        provider?: VaultAiProvider;
+        provider?: VaultAiProvider | 'auto';
         tone?: CustomerReplyTone;
       };
 
@@ -2420,78 +2565,79 @@ ${catalogList}
               },
       });
     } catch (err) {
-      return json(
-        { error: err instanceof Error ? err.message : 'تعذر محاكاة رد الويب هوك.' },
-        500,
-      );
+      const message = err instanceof Error ? err.message : 'تعذر محاكاة رد الويب هوك.';
+      if (isAiKeyRequiredError(err)) {
+        return json({ error: message, code: 'AI_KEY_REQUIRED', needKey: true }, 503);
+      }
+      return json({ error: message }, 500);
     }
   }
 
   if (pathname === '/api/transcribe' && method === 'POST') {
     try {
-      const { audioBase64, mimeType = 'audio/webm', provider = 'gemini' } =
+      const { audioBase64, mimeType = 'audio/webm', provider = 'auto' } =
         (await request.json()) as {
           audioBase64?: string;
           mimeType?: string;
-          provider?: VaultAiProvider;
+          provider?: VaultAiProvider | 'auto';
         };
 
       if (!audioBase64 || typeof audioBase64 !== 'string') {
         return json({ error: 'ملف الصوت غير موجود.' }, 400);
       }
 
-      if (provider === 'groq') {
-        const groqCandidates = resolveOrderedAiKeys(
-          'groq',
-          vaultSecrets.aiKeys,
-          hints,
-          vaultSecrets.replacedEnvIds || [],
-        );
-        if (groqCandidates.length > 0) {
-          const audioBytes = base64ToBytes(audioBase64);
-          const ext = mimeType.includes('mp4') ? 'm4a' : mimeType.includes('wav') ? 'wav' : 'webm';
-          let lastErr = 'تعذر تحويل الصوت عبر Groq Whisper.';
-          let lastStatus = 502;
-          for (const { record, isVault } of groqCandidates) {
-            const formData = new FormData();
-            formData.append('file', new Blob([audioBytes], { type: mimeType }), `voice.${ext}`);
-            formData.append('model', 'whisper-large-v3-turbo');
+      const replaced = vaultSecrets.replacedEnvIds || [];
+      const customVars = vaultSecrets.customVariables || [];
+      const groqCandidates = resolveOrderedAiKeys(
+        'groq',
+        vaultSecrets.aiKeys,
+        hints,
+        replaced,
+        customVars,
+      );
 
-            const groqRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
-              method: 'POST',
-              headers: { Authorization: `Bearer ${record.apiKey}` },
-              body: formData,
+      if (provider !== 'gemini' && groqCandidates.length > 0) {
+        const audioBytes = base64ToBytes(audioBase64);
+        const ext = mimeType.includes('mp4') ? 'm4a' : mimeType.includes('wav') ? 'wav' : 'webm';
+        let lastErr = 'تعذر تحويل الصوت عبر Groq Whisper.';
+        let lastStatus = 502;
+        for (const { record, isVault } of groqCandidates) {
+          const formData = new FormData();
+          formData.append('file', new Blob([audioBytes], { type: mimeType }), `voice.${ext}`);
+          formData.append('model', 'whisper-large-v3-turbo');
+
+          const groqRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${record.apiKey}` },
+            body: formData,
+          });
+          const groqJson = (await groqRes.json()) as {
+            text?: string;
+            error?: { message?: string };
+          };
+          if (groqRes.ok) {
+            updateAiKeyTelemetry(record.id, isVault, 'healthy');
+            return json({
+              text: (groqJson.text || '').trim(),
+              engine: 'groq-whisper-large-v3-turbo',
             });
-            const groqJson = (await groqRes.json()) as {
-              text?: string;
-              error?: { message?: string };
-            };
-            if (groqRes.ok) {
-              updateAiKeyTelemetry(record.id, isVault, 'healthy');
-              return json({
-                text: (groqJson.text || '').trim(),
-                engine: 'groq-whisper-large-v3-turbo',
-              });
-            }
-            lastStatus = groqRes.status;
-            lastErr = groqJson.error?.message || lastErr;
-            updateAiKeyTelemetry(
-              record.id,
-              isVault,
-              groqRes.status === 429 ? 'rate_limited' : 'error',
-              lastErr,
-            );
           }
-          if (
-            resolveOrderedAiKeys(
-              'gemini',
-              vaultSecrets.aiKeys,
-              hints,
-              vaultSecrets.replacedEnvIds || [],
-            ).length === 0
-          ) {
-            return json({ error: lastErr }, lastStatus);
-          }
+          lastStatus = groqRes.status;
+          lastErr = groqJson.error?.message || lastErr;
+          updateAiKeyTelemetry(
+            record.id,
+            isVault,
+            groqRes.status === 429 ? 'rate_limited' : 'error',
+            lastErr,
+          );
+        }
+        if (
+          resolveOrderedAiKeys('gemini', vaultSecrets.aiKeys, hints, replaced, customVars).length === 0
+        ) {
+          return json(
+            { error: lastErr, code: 'AI_KEY_REQUIRED', needKey: true, status: lastStatus },
+            503,
+          );
         }
       }
 
@@ -2514,10 +2660,11 @@ ${catalogList}
         engine: 'gemini-3.5-transcribe',
       });
     } catch (err) {
-      return json(
-        { error: err instanceof Error ? err.message : 'تعذر تحويل الصوت إلى نص.' },
-        500,
-      );
+      const message = err instanceof Error ? err.message : 'تعذر تحويل الصوت إلى نص.';
+      if (isAiKeyRequiredError(err)) {
+        return json({ error: message, code: 'AI_KEY_REQUIRED', needKey: true }, 503);
+      }
+      return json({ error: message }, 500);
     }
   }
 
@@ -2712,7 +2859,7 @@ ${catalogList}
             stock: p.stock,
             description: p.description,
           })),
-          provider: 'gemini',
+          provider: 'auto',
           tone: 'egyptian_warm',
         });
         if (reply) {
@@ -2755,7 +2902,7 @@ ${catalogList}
             stock: p.stock,
             description: p.description,
           })),
-          provider: 'gemini',
+          provider: 'auto',
           tone: 'egyptian_warm',
         });
         if (reply) {

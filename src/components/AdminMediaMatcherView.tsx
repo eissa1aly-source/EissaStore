@@ -23,8 +23,10 @@ import {
   captureCurrentVideoFrame,
   compressImageFile,
   extractVideoKeyframes,
+  isAiKeyRequiredClientError,
   safeParseJsonResponse,
 } from '../lib/mediaProcessing';
+import { QuickAiKeyPromptCard } from './QuickAiKeyPromptCard';
 
 interface DraftPublishEntry {
   draft: {
@@ -43,6 +45,7 @@ interface AdminMediaMatcherViewProps {
   currency: StoreCurrency;
   onPublishProducts: (drafts: DraftPublishEntry[]) => Promise<void>;
   onOpenStorefront: () => void;
+  onVaultChanged?: () => void | Promise<void>;
 }
 
 interface AnalyzedFrameState extends VideoKeyframe {
@@ -111,6 +114,7 @@ export function AdminMediaMatcherView({
   currency,
   onPublishProducts,
   onOpenStorefront,
+  onVaultChanged,
 }: AdminMediaMatcherViewProps) {
   // Video states
   const [videoFile, setVideoFile] = useState<File | null>(null);
@@ -139,6 +143,8 @@ export function AdminMediaMatcherView({
   // Feedback / publishing
   const [publishing, setPublishing] = useState(false);
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [keyRequiredPrompt, setKeyRequiredPrompt] = useState<string | null>(null);
+  const retryActionRef = useRef<(() => Promise<void>) | null>(null);
 
   const videoInputRef = useRef<HTMLInputElement | null>(null);
   const videoPlayerRef = useRef<HTMLVideoElement | null>(null);
@@ -221,8 +227,9 @@ export function AdminMediaMatcherView({
     if (!adminToken || targetFrames.length === 0) return;
     setAnalyzingVideo(true);
     setNotice(null);
+    setKeyRequiredPrompt(null);
     try {
-      const chunkSize = 10;
+      const chunkSize = 4;
       const mergedMap = new Map<string, AnalyzedFrameState>(targetFrames.map((f) => [f.id, f]));
 
       for (let start = 0; start < targetFrames.length; start += chunkSize) {
@@ -292,10 +299,13 @@ export function AdminMediaMatcherView({
         text: `تم فحص ${finalList.length} لقطة من الفيديو واستخراج ${foundCount} لقطة مكتوب عليها كود منتج.`,
       });
     } catch (err) {
-      setNotice({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'فشل تحليل الفيديو بالذكاء الاصطناعي.',
-      });
+      const msg = err instanceof Error ? err.message : 'فشل تحليل الفيديو بالذكاء الاصطناعي.';
+      if (isAiKeyRequiredClientError(err)) {
+        retryActionRef.current = () => analyzeVideoFrameList(targetFrames);
+        setKeyRequiredPrompt(msg);
+      } else {
+        setNotice({ type: 'err', text: msg });
+      }
     } finally {
       setAnalyzingVideo(false);
     }
@@ -373,8 +383,9 @@ export function AdminMediaMatcherView({
     if (!adminToken || uploadedPhotos.length === 0) return;
     setAnalyzingPhotos(true);
     setNotice(null);
+    setKeyRequiredPrompt(null);
     try {
-      const chunkSize = 8;
+      const chunkSize = 4;
       const mergedMap = new Map<string, UploadedPhotoState>(
         uploadedPhotos.map((p) => [p.id, p]),
       );
@@ -437,10 +448,13 @@ export function AdminMediaMatcherView({
         text: `تم فحص ${nextList.length} صورة واستخراج أرقام/أكواد المنتجات المكتوبة عليها بنجاح.`,
       });
     } catch (err) {
-      setNotice({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'فشل قراءة أكواد الصور.',
-      });
+      const msg = err instanceof Error ? err.message : 'فشل قراءة أكواد الصور.';
+      if (isAiKeyRequiredClientError(err)) {
+        retryActionRef.current = handleExtractPhotoCodes;
+        setKeyRequiredPrompt(msg);
+      } else {
+        setNotice({ type: 'err', text: msg });
+      }
     } finally {
       setAnalyzingPhotos(false);
     }
@@ -450,6 +464,7 @@ export function AdminMediaMatcherView({
     if (!adminToken || videoFrames.length === 0 || uploadedPhotos.length === 0) return;
     setMatchingBusy(true);
     setNotice(null);
+    setKeyRequiredPrompt(null);
     try {
       const targetFrames = codedFrames.length > 0 ? codedFrames : videoFrames;
       const res = await fetch('/api/admin/ai/match-images-with-video', {
@@ -532,10 +547,13 @@ export function AdminMediaMatcherView({
         text: `اكتملت المطابقة: تم العثور على ${nextMatches.length} تطابق بين الصور المرفوعة ولقطات الفيديو.`,
       });
     } catch (err) {
-      setNotice({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'فشلت مطابقة الصور مع الفيديو.',
-      });
+      const msg = err instanceof Error ? err.message : 'فشلت مطابقة الصور مع الفيديو.';
+      if (isAiKeyRequiredClientError(err)) {
+        retryActionRef.current = handleMatchImagesWithVideo;
+        setKeyRequiredPrompt(msg);
+      } else {
+        setNotice({ type: 'err', text: msg });
+      }
     } finally {
       setMatchingBusy(false);
     }
@@ -698,6 +716,24 @@ export function AdminMediaMatcherView({
           عرض المتجر الآن
         </button>
       </div>
+
+      {keyRequiredPrompt !== null && (
+        <QuickAiKeyPromptCard
+          isAdmin={Boolean(adminToken)}
+          adminToken={adminToken}
+          errorText={keyRequiredPrompt}
+          onDismiss={() => setKeyRequiredPrompt(null)}
+          onVaultChanged={onVaultChanged}
+          onOpenStorefront={onOpenStorefront}
+          onKeyReady={async () => {
+            setKeyRequiredPrompt(null);
+            setNotice(null);
+            const retry = retryActionRef.current;
+            retryActionRef.current = null;
+            if (retry) await retry();
+          }}
+        />
+      )}
 
       {notice && (
         <div

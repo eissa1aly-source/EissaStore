@@ -36,6 +36,8 @@ import {
 } from '../lib/firebase';
 import { AdminVaultPanel } from './AdminVaultPanel';
 import { TokenInputWithPaste } from './TokenInputWithPaste';
+import { QuickAiKeyPromptCard } from './QuickAiKeyPromptCard';
+import { isAiKeyRequiredClientError, safeParseJsonResponse } from '../lib/mediaProcessing';
 
 interface ChannelsAndOrdersViewProps {
   adminToken: string | null;
@@ -185,6 +187,7 @@ export function ChannelsAndOrdersView({
   const [generatedReply, setGeneratedReply] = useState('');
   const [generatingReply, setGeneratingReply] = useState(false);
   const [replyError, setReplyError] = useState<string | null>(null);
+  const [replyKeyRequired, setReplyKeyRequired] = useState<string | null>(null);
   const [copiedReply, setCopiedReply] = useState(false);
   const [speakingReply, setSpeakingReply] = useState(false);
 
@@ -382,11 +385,11 @@ export function ChannelsAndOrdersView({
     }
   };
 
-  const handleSimulateWebhook = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const runSimulateWebhook = async () => {
     if (!adminToken || !simMessage.trim() || simRunning) return;
     setSimRunning(true);
     setChannelTestErr(null);
+    setReplyKeyRequired(null);
     try {
       const res = await fetch('/api/admin/channels/simulate-webhook', {
         method: 'POST',
@@ -412,14 +415,13 @@ export function ChannelsAndOrdersView({
           })),
         }),
       });
-      const data = (await res.json()) as {
+      const data = await safeParseJsonResponse<{
         reply?: string;
         providerUsed?: string;
         webhookStatus?: string;
         simulatedMetaPayload?: unknown;
-        error?: string;
-      };
-      if (!res.ok || !data.reply) throw new Error(data.error || 'فشل محاكاة الرد التلقائي.');
+      }>(res, 'فشل محاكاة الرد التلقائي.');
+      if (!data.reply) throw new Error('فشل محاكاة الرد التلقائي.');
       setSimOutcome({
         reply: data.reply,
         providerUsed: data.providerUsed || provider,
@@ -427,18 +429,28 @@ export function ChannelsAndOrdersView({
         simulatedMetaPayload: data.simulatedMetaPayload,
       });
     } catch (err) {
-      setChannelTestErr(err instanceof Error ? err.message : 'تعذر محاكاة رسالة العميل.');
+      const msg = err instanceof Error ? err.message : 'تعذر محاكاة رسالة العميل.';
+      if (isAiKeyRequiredClientError(err)) {
+        setReplyKeyRequired(msg);
+      } else {
+        setChannelTestErr(msg);
+      }
     } finally {
       setSimRunning(false);
     }
   };
 
-  const handleGenerateReply = async (e: React.FormEvent) => {
+  const handleSimulateWebhook = async (e: React.FormEvent) => {
     e.preventDefault();
+    await runSimulateWebhook();
+  };
+
+  const runGenerateReply = async () => {
     if (!customerMessage.trim() || generatingReply) return;
 
     setGeneratingReply(true);
     setReplyError(null);
+    setReplyKeyRequired(null);
     try {
       const res = await fetch('/api/store/customer-reply', {
         method: 'POST',
@@ -464,9 +476,9 @@ export function ChannelsAndOrdersView({
           })),
         }),
       });
-      const data = (await res.json()) as { reply?: string; error?: string };
-      if (!res.ok || !data.reply) {
-        throw new Error(data.error || 'تعذر صياغة الرد.');
+      const data = await safeParseJsonResponse<{ reply?: string }>(res, 'تعذر صياغة الرد.');
+      if (!data.reply) {
+        throw new Error('تعذر صياغة الرد.');
       }
 
       setGeneratedReply(data.reply);
@@ -480,10 +492,20 @@ export function ChannelsAndOrdersView({
         status: 'replied',
       });
     } catch (err) {
-      setReplyError(err instanceof Error ? err.message : 'حدث خطأ.');
+      const msg = err instanceof Error ? err.message : 'حدث خطأ.';
+      if (isAiKeyRequiredClientError(err)) {
+        setReplyKeyRequired(msg);
+      } else {
+        setReplyError(msg);
+      }
     } finally {
       setGeneratingReply(false);
     }
+  };
+
+  const handleGenerateReply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runGenerateReply();
   };
 
   const handleSpeakReply = async () => {
@@ -716,6 +738,20 @@ export function ChannelsAndOrdersView({
               placeholder="الصق رسالة العميل من واتساب أو تعليق فيسبوك هنا..."
               className="w-full p-3 text-sm bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 rounded-lg"
             />
+
+            {replyKeyRequired && (
+              <QuickAiKeyPromptCard
+                isAdmin={Boolean(adminToken)}
+                adminToken={adminToken}
+                errorText={replyKeyRequired}
+                onDismiss={() => setReplyKeyRequired(null)}
+                onVaultChanged={onVaultChanged}
+                onKeyReady={async () => {
+                  setReplyKeyRequired(null);
+                  if (customerMessage.trim()) await runGenerateReply();
+                }}
+              />
+            )}
 
             {replyError && (
               <div className="text-xs text-rose-600 dark:text-rose-400">{replyError}</div>
