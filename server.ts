@@ -540,8 +540,25 @@ async function startServer() {
     }
   });
 
+  app.get('/api/admin/vault/export-env', requireAdmin, (_req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const bundle = buildVaultFullExportBundle(vaultSecrets, getEnvHints());
+      return res.json({
+        exportedAt: bundle.exportedAt,
+        stats: bundle.stats,
+        envText: bundle.envText,
+      });
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'تعذر تجهيز ملف المتغيرات.',
+      });
+    }
+  });
+
   app.post('/api/admin/vault/export-bundle', requireAdmin, async (req: Request, res: Response) => {
     try {
+      res.setHeader('Cache-Control', 'no-store');
       const { password } = req.body as { password?: string };
       if (typeof password !== 'string' || !password || !verifyAdminPassword(password)) {
         return res.status(401).json({

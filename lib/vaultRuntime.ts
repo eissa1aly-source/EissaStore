@@ -1592,41 +1592,27 @@ export function buildVaultFullExportBundle(
   env: VaultEnvHints,
 ): VaultExportBundleResult {
   const exportedAt = new Date().toISOString();
+  const emittedKeys = new Set<string>();
   const lines: string[] = [
     '# ===================================================================',
-    '# متجر عيسى علي (Eissa Aly) - نسخة التوكينات ومفاتيح API والمتغيرات',
+    '# متجر عيسى علي (Eissa Aly) - ملف المتغيرات والتوكينات ومفاتيح API (.env)',
     `# Exported At: ${exportedAt}`,
     '# ملاحظة أمنية: احتفظ بهذا الملف في مكان آمن ولا تشاركه علناً.',
     '# ===================================================================',
     '',
   ];
 
-  // 1. Host environment status comments (never leak raw host process.env secrets)
-  lines.push('# --- متغيرات الخادم الأساسية (مضبوطة على الاستضافة ولا تُكشف تلقائياً) ---');
-  const hostKeys: Array<keyof VaultEnvHints> = [
-    'GEMINI_API_KEY',
-    'GROQ_API_KEY',
-    'SUPABASE_URL',
-    'SUPABASE_SERVICE_ROLE_KEY',
-    'ADMIN_PASSWORD',
-    'VAULT_MASTER_KEY',
-    'SESSION_SECRET',
-  ];
-  for (const hk of hostKeys) {
-    const hasHost = Boolean((env[hk] || '').trim());
-    lines.push(
-      hasHost
-        ? `# ${hk}=<CONFIGURED_IN_HOST_SECRETS>`
-        : `# ${hk}=<NOT_SET_IN_HOST_SECRETS>`,
-    );
-  }
-  lines.push('');
-
-  // 2. AI Keys from Vault
+  // 1. AI Keys from Vault (per-provider numbering so first Gemini = GEMINI_API_KEY, first Groq = GROQ_API_KEY)
   if (vault.aiKeys.length > 0) {
     lines.push('# --- مفاتيح الذكاء الاصطناعي المحفوظة في الخزنة ---');
-    vault.aiKeys.forEach((k, idx) => {
-      const n = idx + 1;
+    const providerCounts: Record<VaultAiProvider, number> = {
+      gemini: 0,
+      groq: 0,
+      openai_compatible: 0,
+    };
+    vault.aiKeys.forEach((k) => {
+      providerCounts[k.provider] = (providerCounts[k.provider] || 0) + 1;
+      const n = providerCounts[k.provider];
       const prefix =
         k.provider === 'gemini'
           ? `GEMINI_API_KEY${n > 1 ? `_${n}` : ''}`
@@ -1635,57 +1621,106 @@ export function buildVaultFullExportBundle(
             : `OPENAI_COMPATIBLE_API_KEY_${n}`;
       lines.push(`# [${k.provider}] ${k.label}${k.model ? ` (model: ${k.model})` : ''}`);
       lines.push(`${prefix}=${escapeEnvValue(k.apiKey)}`);
+      emittedKeys.add(prefix);
       if (k.baseUrl) {
-        lines.push(`OPENAI_COMPATIBLE_BASE_URL_${n}=${escapeEnvValue(k.baseUrl)}`);
+        const baseKey = `OPENAI_COMPATIBLE_BASE_URL_${n}`;
+        lines.push(`${baseKey}=${escapeEnvValue(k.baseUrl)}`);
+        emittedKeys.add(baseKey);
       }
       for (const fld of k.extraFields || []) {
         const safeSub = sanitizeCustomVarName(fld.key) || 'EXTRA';
-        lines.push(`${prefix}__${safeSub}=${escapeEnvValue(fld.value)}`);
+        const subKey = `${prefix}__${safeSub}`;
+        lines.push(`${subKey}=${escapeEnvValue(fld.value)}`);
+        emittedKeys.add(subKey);
       }
     });
     lines.push('');
   }
 
-  // 3. Supabase Databases from Vault
+  // 2. Supabase Databases from Vault (and non-secret SUPABASE_URL if configured in host env)
   if (vault.databases.length > 0) {
     lines.push('# --- قواعد بيانات Supabase المحفوظة في الخزنة ---');
     vault.databases.forEach((db, idx) => {
       const suffix = idx === 0 ? '' : `_${idx + 1}`;
+      const urlKey = `SUPABASE_URL${suffix}`;
+      const apiKeyName = `SUPABASE_SERVICE_ROLE_KEY${suffix}`;
       lines.push(`# ${db.label} (Limit: ${db.capacityLimitMb}MB, Priority: ${db.priority})`);
-      lines.push(`SUPABASE_URL${suffix}=${escapeEnvValue(db.projectUrl)}`);
-      lines.push(`SUPABASE_SERVICE_ROLE_KEY${suffix}=${escapeEnvValue(db.apiKey)}`);
+      lines.push(`${urlKey}=${escapeEnvValue(db.projectUrl)}`);
+      lines.push(`${apiKeyName}=${escapeEnvValue(db.apiKey)}`);
+      emittedKeys.add(urlKey);
+      emittedKeys.add(apiKeyName);
     });
+    lines.push('');
+  } else if ((env.SUPABASE_URL || '').trim()) {
+    lines.push('# --- رابط مشروع Supabase العام ---');
+    lines.push(`SUPABASE_URL=${escapeEnvValue((env.SUPABASE_URL || '').trim())}`);
+    emittedKeys.add('SUPABASE_URL');
     lines.push('');
   }
 
-  // 4. Meta Channels from Vault
+  // 3. Meta Channels from Vault (plus non-secret numeric IDs if set in host env)
   const mc = vault.metaChannels || {};
+  const effMeta = resolveEffectiveMetaChannels(mc, env);
   const metaPairs: Array<[string, string | undefined]> = [
     ['META_VERIFY_TOKEN', mc.metaVerifyToken],
     ['WHATSAPP_ACCESS_TOKEN', mc.whatsappAccessToken],
-    ['WHATSAPP_PHONE_NUMBER_ID', mc.whatsappPhoneNumberId],
+    ['WHATSAPP_PHONE_NUMBER_ID', mc.whatsappPhoneNumberId || effMeta.whatsappPhoneNumberId],
     ['FACEBOOK_PAGE_ACCESS_TOKEN', mc.facebookPageAccessToken],
-    ['FACEBOOK_PAGE_ID', mc.facebookPageId],
+    ['FACEBOOK_PAGE_ID', mc.facebookPageId || effMeta.facebookPageId],
   ];
   const configuredMeta = metaPairs.filter(([, val]) => Boolean(val && val.trim()));
   if (configuredMeta.length > 0) {
     lines.push('# --- توكينات واتساب وفيسبوك (Meta Cloud API) ---');
     for (const [k, v] of configuredMeta) {
-      lines.push(`${k}=${escapeEnvValue(v || '')}`);
+      lines.push(`${k}=${escapeEnvValue((v || '').trim())}`);
+      emittedKeys.add(k);
     }
     lines.push('');
   }
 
-  // 5. Custom Variables & Extra Fields
+  // 4. Custom Variables & Extra Fields
   const customVars = vault.customVariables || [];
   if (customVars.length > 0) {
     lines.push('# --- المتغيرات والتوكينات المخصصة وحقولها الإضافية ---');
     for (const v of customVars) {
       lines.push(`# ${v.label} [${v.category}]${v.notes ? ` - ${v.notes}` : ''}`);
       lines.push(`${v.name}=${escapeEnvValue(v.value)}`);
+      emittedKeys.add(v.name);
       for (const fld of v.extraFields || []) {
         const sub = sanitizeCustomVarName(fld.key) || 'EXTRA';
-        lines.push(`${v.name}__${sub}=${escapeEnvValue(fld.value)}`);
+        const subKey = `${v.name}__${sub}`;
+        lines.push(`${subKey}=${escapeEnvValue(fld.value)}`);
+        emittedKeys.add(subKey);
+      }
+    }
+    lines.push('');
+  }
+
+  // 5. Remaining Standard System Variables (never expose server-only process.env secrets)
+  const hostKeys: Array<keyof VaultEnvHints> = [
+    'GEMINI_API_KEY',
+    'GROQ_API_KEY',
+    'SUPABASE_URL',
+    'SUPABASE_SERVICE_ROLE_KEY',
+    'META_VERIFY_TOKEN',
+    'WHATSAPP_ACCESS_TOKEN',
+    'WHATSAPP_PHONE_NUMBER_ID',
+    'FACEBOOK_PAGE_ACCESS_TOKEN',
+    'FACEBOOK_PAGE_ID',
+    'ADMIN_PASSWORD',
+    'VAULT_MASTER_KEY',
+    'SESSION_SECRET',
+  ];
+  const remainingHostKeys = hostKeys.filter((hk) => !emittedKeys.has(hk));
+  if (remainingHostKeys.length > 0) {
+    lines.push('# --- بقية متغيرات النظام (الأسرار المضبوطة في الاستضافة محمية على الخادم) ---');
+    for (const hk of remainingHostKeys) {
+      const hasHost = Boolean((env[hk] || '').trim());
+      if (hasHost) {
+        lines.push(`# ${hk}=<CONFIGURED_IN_HOST_SECRETS>`);
+      } else {
+        lines.push(`# ${hk}=<غير مضبوط في الخزنة بعد>`);
+        lines.push(`${hk}=`);
       }
     }
     lines.push('');

@@ -685,6 +685,33 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     }
   }
 
+  if (pathname === '/api/admin/vault/export-env' && method === 'GET') {
+    const unauthorized = await requireAdmin(request, env);
+    if (unauthorized) return unauthorized;
+    try {
+      const bundle = buildVaultFullExportBundle(vaultSecrets, hints);
+      return new Response(
+        JSON.stringify({
+          exportedAt: bundle.exportedAt,
+          stats: bundle.stats,
+          envText: bundle.envText,
+        }),
+        {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          },
+        },
+      );
+    } catch (err) {
+      return json(
+        { error: err instanceof Error ? err.message : 'تعذر تجهيز ملف المتغيرات.' },
+        500,
+      );
+    }
+  }
+
   if (pathname === '/api/admin/vault/export-bundle' && method === 'POST') {
     const unauthorized = await requireAdmin(request, env);
     if (unauthorized) return unauthorized;
@@ -702,7 +729,13 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
         (env.ADMIN_PASSWORD || claimedAdminCredential?.hashHex || '').trim(),
       );
       const encryptedBlob = await encryptVaultPayload(vaultSecrets, master);
-      return json({ ...bundle, encryptedBlob });
+      return new Response(JSON.stringify({ ...bundle, encryptedBlob }), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
+      });
     } catch (err) {
       return json(
         { error: err instanceof Error ? err.message : 'تعذر تجهيز ملف التوكينات الكامل.' },

@@ -393,6 +393,23 @@ export default function App() {
     }
   };
 
+  const handleAdminSessionInvalid = useCallback(async () => {
+    setAdminToken(null);
+    setAdminPasswordInput('');
+    setShowAdminPassword(false);
+    setAdminAuthError(
+      'انتهت جلسة الأدمن أو أُعيد تشغيل الخادم. أعد إدخال كلمة المرور للمتابعة.',
+    );
+    setAdminModalOpen(true);
+    try {
+      const res = await fetch('/api/admin/status', { cache: 'no-store' });
+      const data = (await res.json()) as { setupRequired?: boolean };
+      setAdminSetupRequired(Boolean(data.setupRequired));
+    } catch {
+      setAdminSetupRequired(false);
+    }
+  }, []);
+
   const handleSaveProduct = async (
     draft: Omit<ProductItem, 'createdAtMs' | 'updatedAtMs'>,
     isNew: boolean,
@@ -955,6 +972,7 @@ export default function App() {
                 inquiries={inquiries}
                 storeProfile={storeProfile}
                 onOpenFreeCloudTab={() => setActiveTab('storage')}
+                onAdminSessionInvalid={handleAdminSessionInvalid}
               />
             </div>
           )}

@@ -55,6 +55,7 @@ interface BackupAndDriveHubProps {
   storeProfile: StoreProfileItem;
   onVaultRestored: () => Promise<void>;
   onOpenFreeCloudTab?: () => void;
+  onAdminSessionInvalid?: () => void;
 }
 
 interface ExportBundleResponse {
@@ -158,6 +159,7 @@ export function BackupAndDriveHub({
   storeProfile,
   onVaultRestored,
   onOpenFreeCloudTab,
+  onAdminSessionInvalid,
 }: BackupAndDriveHubProps) {
   const [driveToken, setDriveToken] = useState<string | null>(() => getDriveAccessToken());
   const [driveFiles, setDriveFiles] = useState<DriveFileItem[]>([]);
@@ -327,6 +329,10 @@ export function BackupAndDriveHub({
         headers: { Authorization: `Bearer ${adminToken}` },
       });
       const data = (await res.json()) as { encryptedBlob?: string; error?: string };
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        throw new Error(data.error || 'انتهت جلسة الأدمن. يرجى تسجيل الدخول مرة أخرى.');
+      }
       if (!res.ok || !data.encryptedBlob) {
         throw new Error(data.error || 'تعذر تصدير النسخة المشفرة.');
       }
@@ -371,6 +377,9 @@ export function BackupAndDriveHub({
         body: JSON.stringify({ password: unlockPassword }),
       });
       const data = (await res.json()) as ExportBundleResponse;
+      if (res.status === 401 && data.error?.includes('هذه الصلاحية متاحة للأدمن')) {
+        onAdminSessionInvalid?.();
+      }
       if (!res.ok) {
         throw new Error(data.error || 'تعذر فتح ملف التوكينات الكامل.');
       }

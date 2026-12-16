@@ -11,6 +11,7 @@ import {
   Code2,
   Copy,
   Database,
+  Download,
   HardDrive,
   KeyRound,
   Layers,
@@ -154,6 +155,7 @@ interface AdminVaultPanelProps {
   inquiries?: CustomerInquiryItem[];
   storeProfile?: StoreProfileItem;
   onOpenFreeCloudTab?: () => void;
+  onAdminSessionInvalid?: () => void;
 }
 
 interface AiDiagnoseResult {
@@ -394,6 +396,7 @@ export function AdminVaultPanel({
   inquiries = [],
   storeProfile = DEFAULT_STORE_PROFILE,
   onOpenFreeCloudTab,
+  onAdminSessionInvalid,
 }: AdminVaultPanelProps) {
   const [aiKeys, setAiKeys] = useState<PublicAiKeyView[]>([]);
   const [databases, setDatabases] = useState<PublicDatabaseView[]>([]);
@@ -499,6 +502,9 @@ export function AdminVaultPanel({
   const [diagResult, setDiagResult] = useState<AiDiagnoseResult | null>(null);
   const [diagCopied, setDiagCopied] = useState(false);
 
+  // Direct .env Export State
+  const [templateCopied, setTemplateCopied] = useState(false);
+
   const authHeaders = useCallback(
     () => ({
       'Content-Type': 'application/json',
@@ -506,6 +512,145 @@ export function AdminVaultPanel({
     }),
     [adminToken],
   );
+
+  const triggerEnvDownload = (filename: string, content: string) => {
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const buildEmptyEnvTemplateText = (): string => {
+    const fallbackSystemVars: SystemEnvVariableView[] = [
+      { key: 'GEMINI_API_KEY', label: 'مفتاح Google Gemini للذكاء والصور', category: 'ai', configured: false, source: 'none', maskedPreview: '' },
+      { key: 'GROQ_API_KEY', label: 'مفتاح Groq للرد السريع والصوت', category: 'ai', configured: false, source: 'none', maskedPreview: '' },
+      { key: 'SUPABASE_URL', label: 'رابط مشروع Supabase الأساسي', category: 'database', configured: false, source: 'none', maskedPreview: '' },
+      { key: 'SUPABASE_SERVICE_ROLE_KEY', label: 'مفتاح صلاحية Supabase السري (sb_secret_ / service_role)', category: 'database', configured: false, source: 'none', maskedPreview: '' },
+      { key: 'META_VERIFY_TOKEN', label: 'توكن التحقق من Webhook فيسبوك وواتساب', category: 'channel', configured: false, source: 'none', maskedPreview: '' },
+      { key: 'WHATSAPP_ACCESS_TOKEN', label: 'توكن WhatsApp Cloud API للإرسال الآلي', category: 'channel', configured: false, source: 'none', maskedPreview: '' },
+      { key: 'WHATSAPP_PHONE_NUMBER_ID', label: 'معرّف رقم واتساب للأعمال (Phone Number ID)', category: 'channel', configured: false, source: 'none', maskedPreview: '' },
+      { key: 'FACEBOOK_PAGE_ACCESS_TOKEN', label: 'توكن صفحة فيسبوك للرد التلقائي', category: 'channel', configured: false, source: 'none', maskedPreview: '' },
+      { key: 'FACEBOOK_PAGE_ID', label: 'معرّف صفحة فيسبوك الرقمي', category: 'channel', configured: false, source: 'none', maskedPreview: '' },
+      { key: 'ADMIN_PASSWORD', label: 'كلمة مرور لوحة تحكم الأدمن', category: 'security', configured: false, source: 'none', maskedPreview: '' },
+      { key: 'VAULT_MASTER_KEY', label: 'مفتاح التشفير الرئيسي للخزنة (AES-256-GCM)', category: 'security', configured: false, source: 'none', maskedPreview: '' },
+      { key: 'SESSION_SECRET', label: 'مفتاح توقيع جلسات الأدمن', category: 'security', configured: false, source: 'none', maskedPreview: '' },
+    ];
+    const rows = systemVariables.length > 0 ? systemVariables : fallbackSystemVars;
+    const lines: string[] = [
+      '# ===================================================================',
+      '# متجر عيسى علي (Eissa Aly) - قالب المتغيرات الفارغ (.env)',
+      `# Generated At: ${new Date().toISOString()}`,
+      '# ===================================================================',
+      '',
+    ];
+    for (const sv of rows) {
+      lines.push(`# ${sv.label}`);
+      lines.push(`${sv.key}=`);
+    }
+    for (const cv of customVariables) {
+      lines.push(`# ${cv.label} [${cv.category}]`);
+      lines.push(`${cv.name}=`);
+      for (const fld of cv.extraFields || []) {
+        const cleanSub = fld.key.trim().toUpperCase().replace(/[^A-Z0-9_]/g, '_') || 'EXTRA';
+        lines.push(`${cv.name}__${cleanSub}=`);
+      }
+    }
+    lines.push('');
+    return lines.join('\n');
+  };
+
+  const fetchExportEnvFromServer = async (): Promise<{
+    envText: string;
+    totalSavedCount: number;
+  }> => {
+    if (!adminToken) {
+      throw new Error('يرجى تسجيل دخول الأدمن أولاً لتنزيل ملف المتغيرات بالقيم.');
+    }
+    const res = await fetch('/api/admin/vault/export-env', {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    const data = (await res.json()) as {
+      envText?: string;
+      stats?: { aiKeys?: number; databases?: number; customVariables?: number; metaFields?: number };
+      error?: string;
+    };
+    if (res.status === 401) {
+      onAdminSessionInvalid?.();
+      throw new Error(data.error || 'انتهت جلسة الأدمن. يرجى تسجيل الدخول مرة أخرى.');
+    }
+    if (!res.ok || !data.envText) {
+      throw new Error(data.error || 'تعذر تجهيز ملف المتغيرات من الخادم.');
+    }
+    const s = data.stats || {};
+    const totalSavedCount =
+      (s.aiKeys || 0) + (s.databases || 0) + (s.customVariables || 0) + (s.metaFields || 0);
+    return { envText: data.envText, totalSavedCount };
+  };
+
+  const handleDownloadEnvWithValues = async () => {
+    if (busyAction) return;
+    setBusyAction('export-env');
+    setFeedback(null);
+    try {
+      const { envText, totalSavedCount } = await fetchExportEnvFromServer();
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      triggerEnvDownload(`eissa-aly-store-variables-${dateStamp}.env`, envText);
+      setFeedback({
+        type: 'ok',
+        text:
+          totalSavedCount > 0
+            ? `تم تنزيل ملف المتغيرات (.env) متضمناً ${totalSavedCount} عنصر بقيمه المحفوظة في الخزنة.`
+            : 'تم تنزيل ملف (.env). لا توجد مفاتيح مضافة في الخزنة بعد — أضف مفاتيحك أو الصقها أدناه ليتم تنزيلها بقيمها الكاملة (الأسرار المضبوطة في الاستضافة تبقى محمية على الخادم).',
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'فشل تنزيل ملف المتغيرات.',
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCopyEnvWithValues = async () => {
+    if (busyAction) return;
+    setBusyAction('copy-env');
+    setFeedback(null);
+    try {
+      const { envText, totalSavedCount } = await fetchExportEnvFromServer();
+      await navigator.clipboard.writeText(envText);
+      setTemplateCopied(true);
+      setTimeout(() => setTemplateCopied(false), 2000);
+      setFeedback({
+        type: 'ok',
+        text:
+          totalSavedCount > 0
+            ? `تم نسخ ملف المتغيرات (.env) متضمناً ${totalSavedCount} عنصر بقيمه إلى الحافظة.`
+            : 'تم نسخ ملف المتغيرات إلى الحافظة.',
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'تعذر نسخ المتغيرات إلى الحافظة.',
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDownloadEmptyTemplate = () => {
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    triggerEnvDownload(`eissa-aly-store-template-${dateStamp}.env`, buildEmptyEnvTemplateText());
+    setFeedback({
+      type: 'ok',
+      text: 'تم تنزيل القالب الفارغ للمتغيرات (.env) بدون قيم.',
+    });
+  };
 
   const applyState = useCallback((data: VaultStateResponse) => {
     setAiKeys(Array.isArray(data.aiKeys) ? data.aiKeys : []);
@@ -528,6 +673,10 @@ export function AdminVaultPanel({
         headers: { Authorization: `Bearer ${adminToken}` },
       });
       const data = (await res.json()) as VaultStateResponse;
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        throw new Error(data.error || 'انتهت جلسة الأدمن. يرجى تسجيل الدخول مرة أخرى.');
+      }
       if (!res.ok) throw new Error(data.error || 'تعذر تحميل إعدادات الخزنة.');
       applyState(data);
     } catch (err) {
@@ -538,7 +687,7 @@ export function AdminVaultPanel({
     } finally {
       setLoading(false);
     }
-  }, [adminToken, applyState]);
+  }, [adminToken, applyState, onAdminSessionInvalid]);
 
   useEffect(() => {
     fetchVaultState();
@@ -1245,21 +1394,50 @@ export function AdminVaultPanel({
       {/* SECTION: Unified Variables, Tokens & Extra Custom Fields */}
       {sectionTab === 'variables' && (
         <div className="space-y-6">
-          {/* Smart Multi-Token Paste Importer */}
+          {/* Smart Multi-Token Paste & Direct .env Download Bar */}
           <div className="bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <ClipboardPaste className="w-4 h-4 text-teal-700 dark:text-teal-400" />
-                <span className="text-sm font-bold">استيراد ولصق التوكينات دفعة واحدة (.env Smart Paste)</span>
+                <span className="text-sm font-bold">ملف المتغيرات (.env) والاستيراد دفعة واحدة</span>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleDownloadEnvWithValues}
+                  disabled={busyAction === 'export-env'}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded-lg transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  {busyAction === 'export-env' ? 'جاري التجهيز...' : 'تنزيل ملف المتغيرات بالقيم (.env)'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCopyEnvWithValues}
+                  disabled={busyAction === 'copy-env'}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 disabled:opacity-50 rounded-lg transition-colors"
+                >
+                  {templateCopied ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300" />
+                  )}
+                  {templateCopied ? 'تم النسخ بالقيم' : 'نسخ بالقيم'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadEmptyTemplate}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 rounded-lg transition-colors"
+                >
+                  قالب فارغ
+                </button>
                 <button
                   type="button"
                   onClick={() => setSectionTab('backup')}
                   className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 rounded-lg"
                 >
                   <HardDrive className="w-3.5 h-3.5 text-teal-600" />
-                  تنزيل ملف كامل / Google Drive
+                  Google Drive
                 </button>
                 <button
                   type="button"
@@ -1617,11 +1795,22 @@ export function AdminVaultPanel({
           {/* System Standard Env Variables Overview & Quick Meta Tokens Editor */}
           <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             <div className="lg:col-span-7 bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 rounded-2xl p-6 space-y-4">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-base font-bold">متغيرات النظام الأساسية (Environment Status)</h3>
-                <span className="text-xs text-slate-500 tabular-nums">
-                  {systemVariables.filter((s) => s.configured).length} / {systemVariables.length} مضبوط
-                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleDownloadEnvWithValues}
+                    disabled={busyAction === 'export-env'}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 disabled:opacity-50 rounded-lg transition-colors"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    تنزيل بالقيم (.env)
+                  </button>
+                  <span className="text-xs text-slate-500 tabular-nums">
+                    {systemVariables.filter((s) => s.configured).length} / {systemVariables.length} مضبوط
+                  </span>
+                </div>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-right border-collapse text-xs">
@@ -2754,6 +2943,7 @@ export function AdminVaultPanel({
             await onVaultChanged();
           }}
           onOpenFreeCloudTab={onOpenFreeCloudTab}
+          onAdminSessionInvalid={onAdminSessionInvalid}
         />
       )}
     </div>
