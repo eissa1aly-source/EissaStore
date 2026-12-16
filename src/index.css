@@ -23,6 +23,31 @@
   }
 }
 
+@keyframes store-ticker-rtl {
+  0% {
+    transform: translate3d(-50%, 0, 0);
+  }
+  100% {
+    transform: translate3d(0%, 0, 0);
+  }
+}
+
+.store-ticker-viewport {
+  mask-image: linear-gradient(to right, transparent 0%, #000 24px, #000 calc(100% - 24px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 24px, #000 calc(100% - 24px), transparent 100%);
+}
+
+.store-ticker-track {
+  display: flex;
+  width: max-content;
+  will-change: transform;
+  animation: store-ticker-rtl var(--ticker-duration, 28s) linear infinite;
+}
+
+.store-ticker-viewport:hover .store-ticker-track {
+  animation-play-state: paused;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

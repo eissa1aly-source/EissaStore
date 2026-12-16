@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { ChevronLeft, ChevronRight, Edit3, Eye, EyeOff, Lock, X } from 'lucide-react';
+import { Edit3, Eye, EyeOff, Lock, X } from 'lucide-react';
 import {
   auth,
   clearDriveAccessToken,
@@ -122,8 +122,6 @@ export default function App() {
       'خدمة عملاء سريعة والرد الفوري متاح عبر واتساب وفيسبوك ماسنجر',
     ];
   });
-  const [newsIndex, setNewsIndex] = useState(0);
-  const [newsVisible, setNewsVisible] = useState(true);
   const [newsEditorOpen, setNewsEditorOpen] = useState(false);
   const [newsDraftText, setNewsDraftText] = useState('');
 
@@ -134,13 +132,10 @@ export default function App() {
       : ['مرحباً بكم في متجر عيسى علي · Eissa Aly'];
   }, [newsItems]);
 
-  useEffect(() => {
-    if (!newsVisible || activeNewsItems.length <= 1) return;
-    const timer = window.setInterval(() => {
-      setNewsIndex((prev) => (prev + 1) % activeNewsItems.length);
-    }, 5000);
-    return () => window.clearInterval(timer);
-  }, [newsVisible, activeNewsItems.length]);
+  const tickerDurationSec = useMemo(() => {
+    const totalChars = activeNewsItems.join(' ').length;
+    return Math.max(20, Math.min(60, Math.round(totalChars * 0.22)));
+  }, [activeNewsItems]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
@@ -332,6 +327,7 @@ export default function App() {
     setAdminModalOpen(true);
     try {
       const res = await fetch('/api/admin/status', {
+        cache: 'no-store',
         headers: adminToken ? { Authorization: `Bearer ${adminToken}` } : {},
       });
       const data = (await res.json()) as { setupRequired?: boolean };
@@ -348,11 +344,23 @@ export default function App() {
     setAdminAuthError(null);
     try {
       const endpoint = adminSetupRequired ? '/api/admin/claim' : '/api/admin/login';
-      const res = await fetch(endpoint, {
+      let res = await fetch(endpoint, {
         method: 'POST',
+        cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password: adminPasswordInput }),
       });
+
+      if (adminSetupRequired && res.status === 409) {
+        setAdminSetupRequired(false);
+        res = await fetch('/api/admin/login', {
+          method: 'POST',
+          cache: 'no-store',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: adminPasswordInput }),
+        });
+      }
+
       const data = (await res.json()) as {
         token?: string;
         error?: string;
@@ -651,70 +659,65 @@ export default function App() {
         dir="rtl"
         className="min-h-screen flex flex-col bg-[#FAF9F6] dark:bg-[#0D1117] text-slate-900 dark:text-slate-100"
       >
-        {/* Slim Store News Bar (<= 40px) with Owner Name right beside it */}
-        {newsVisible && (
-          <div className="h-9 px-4 sm:px-6 bg-teal-900 dark:bg-teal-950 text-stone-100 border-b border-teal-800/70 flex items-center justify-between gap-4 text-xs">
-            <div className="flex items-center gap-3 min-w-0 flex-1">
-              <span className="font-display font-bold text-amber-200 whitespace-nowrap shrink-0">
-                عيسى علي · Eissa Aly
-              </span>
-              <span className="text-teal-400/70 shrink-0" aria-hidden="true">
-                |
-              </span>
-              <span className="text-teal-200/90 font-medium whitespace-nowrap shrink-0 hidden sm:inline">
-                أخبار المتجر:
-              </span>
-              <p className="truncate text-stone-100 transition-opacity duration-300">
-                {activeNewsItems[newsIndex % activeNewsItems.length]}
-              </p>
-            </div>
-
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() =>
-                  setNewsIndex(
-                    (prev) => (prev - 1 + activeNewsItems.length) % activeNewsItems.length,
-                  )
-                }
-                className="p-1 text-teal-200 hover:text-white transition-colors"
-                aria-label="الخبر السابق"
+        {/* Slim Smooth Store News Bar (<= 40px) with Owner Name right beside it */}
+        <div className="h-9 px-4 sm:px-6 bg-teal-900 dark:bg-teal-950 text-stone-100 border-b border-teal-800/70 flex items-center justify-between gap-3 text-xs overflow-hidden">
+          <div className="flex items-center gap-3 min-w-0 flex-1">
+            <span className="font-display font-bold text-amber-200 whitespace-nowrap shrink-0">
+              عيسى علي · Eissa Aly
+            </span>
+            <span className="text-teal-400/70 shrink-0" aria-hidden="true">
+              |
+            </span>
+            <span className="text-teal-200/90 font-medium whitespace-nowrap shrink-0 hidden sm:inline">
+              أخبار المتجر:
+            </span>
+            <div
+              dir="ltr"
+              className="store-ticker-viewport flex-1 min-w-0 overflow-hidden"
+            >
+              <div
+                className="store-ticker-track items-center"
+                style={{ '--ticker-duration': `${tickerDurationSec}s` } as React.CSSProperties}
               >
-                <ChevronRight className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setNewsIndex((prev) => (prev + 1) % activeNewsItems.length)}
-                className="p-1 text-teal-200 hover:text-white transition-colors"
-                aria-label="الخبر التالي"
-              >
-                <ChevronLeft className="w-3.5 h-3.5" />
-              </button>
-              {isAdmin && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setNewsDraftText(activeNewsItems.join('\n'));
-                    setNewsEditorOpen(true);
-                  }}
-                  className="p-1 text-teal-200 hover:text-white transition-colors"
-                  aria-label="تعديل شريط الأخبار"
-                  title="تعديل أخبار الشريط"
-                >
-                  <Edit3 className="w-3.5 h-3.5" />
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setNewsVisible(false)}
-                className="p-1 text-teal-200 hover:text-white transition-colors"
-                aria-label="إخفاء شريط الأخبار"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+                {[0, 1].map((dupIdx) => (
+                  <div
+                    key={dupIdx}
+                    aria-hidden={dupIdx === 1}
+                    className="flex items-center shrink-0"
+                  >
+                    {activeNewsItems.map((item, idx) => (
+                      <span
+                        key={`${dupIdx}_${idx}`}
+                        dir="rtl"
+                        className="inline-flex items-center gap-4 px-5 text-stone-100 whitespace-nowrap"
+                      >
+                        <span>{item}</span>
+                        <span className="text-amber-300/80 text-[10px]" aria-hidden="true">
+                          ◆
+                        </span>
+                      </span>
+                    ))}
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
-        )}
+
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => {
+                setNewsDraftText(activeNewsItems.join('\n'));
+                setNewsEditorOpen(true);
+              }}
+              className="p-1 text-teal-200 hover:text-white transition-colors shrink-0"
+              aria-label="تعديل شريط الأخبار"
+              title="تعديل أخبار الشريط"
+            >
+              <Edit3 className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
 
         {/* Top Bar Contract: 3 zones separated by gap-8 */}
         <header className="h-16 px-4 sm:px-6 bg-white dark:bg-[#161B22] border-b border-stone-200 dark:border-slate-800 flex items-center justify-between gap-8 sticky top-0 z-20">
@@ -1055,7 +1058,6 @@ export default function App() {
                   .filter(Boolean);
                 if (next.length > 0) {
                   setNewsItems(next);
-                  setNewsIndex(0);
                   try {
                     localStorage.setItem('eissa_store_news', JSON.stringify(next));
                   } catch {

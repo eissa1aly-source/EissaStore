@@ -437,6 +437,7 @@ async function startServer() {
 
   // Admin Auth Routes (server-side verification only)
   app.get('/api/admin/status', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     const authHeader = req.headers.authorization || '';
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     res.json({
@@ -446,6 +447,7 @@ async function startServer() {
   });
 
   app.post('/api/admin/claim', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     if (!isAdminSetupRequired()) {
       return res.status(409).json({
         error: 'تم تعيين كلمة مرور الأدمن مسبقاً. يرجى تسجيل الدخول.',
@@ -462,6 +464,7 @@ async function startServer() {
   });
 
   app.post('/api/admin/login', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     if (isAdminSetupRequired()) {
       return res.status(400).json({
         error: 'يرجى تعيين كلمة مرور الأدمن أولاً.',

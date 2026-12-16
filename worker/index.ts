@@ -96,6 +96,7 @@ interface CatalogSummaryItem {
 const ALLOWED_VOICES = new Set(['Kore', 'Puck', 'Zephyr', 'Fenrir', 'Charon']);
 const ADMIN_TOKEN_TTL_MS = 8 * 60 * 60 * 1000;
 
+let claimedAdminCredential: { saltHex: string; hashHex: string } | null = null;
 let vaultSecrets: VaultSecretsPayload = { aiKeys: [], databases: [], replacedEnvIds: [] };
 let envSupabaseStatus: VaultDatabaseRecord | null = null;
 
@@ -155,10 +156,13 @@ function updateAiKeyTelemetry(
   );
 }
 
-function json(data: unknown, status = 200): Response {
+function json(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      ...extraHeaders,
+    },
   });
 }
 
@@ -209,12 +213,63 @@ async function timingSafeEqualStr(a: string, b: string): Promise<boolean> {
   return diff === 0;
 }
 
+function hexToBytes(hex: string): Uint8Array<ArrayBuffer> {
+  const len = Math.floor(hex.length / 2);
+  const buf = new ArrayBuffer(len);
+  const bytes = new Uint8Array(buf);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16) || 0;
+  }
+  return bytes;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function pbkdf2HashHex(password: string, saltHex: string): Promise<string> {
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits'],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt: hexToBytes(saltHex),
+      iterations: 100000,
+      hash: 'SHA-256',
+    },
+    keyMaterial,
+    256,
+  );
+  return bytesToHex(new Uint8Array(bits));
+}
+
+function isAdminSetupRequired(env: Env): boolean {
+  const envPass = (env.ADMIN_PASSWORD || '').trim();
+  return !envPass && !claimedAdminCredential;
+}
+
+async function verifyAdminPassword(candidate: string, env: Env): Promise<boolean> {
+  const envPass = (env.ADMIN_PASSWORD || '').trim();
+  if (envPass) {
+    return timingSafeEqualStr(candidate, envPass);
+  }
+  if (!claimedAdminCredential) return false;
+  const candidateHex = await pbkdf2HashHex(candidate, claimedAdminCredential.saltHex);
+  return timingSafeEqualStr(candidateHex, claimedAdminCredential.hashHex);
+}
+
 async function getHmacKey(env: Env): Promise<CryptoKey | null> {
   const rawSecret = (env.SESSION_SECRET || '').trim();
   const adminPass = (env.ADMIN_PASSWORD || '').trim();
-  if (!rawSecret && !adminPass) return null;
+  const claimedHash = claimedAdminCredential?.hashHex || '';
+  if (!rawSecret && !adminPass && !claimedHash) return null;
   const keyMaterial = await sha256Bytes(
-    rawSecret || `eissa-aly-store-session:${adminPass}`,
+    rawSecret || `eissa-aly-store-session:${adminPass || claimedHash}`,
   );
   return crypto.subtle.importKey(
     'raw',
@@ -228,7 +283,7 @@ async function getHmacKey(env: Env): Promise<CryptoKey | null> {
 async function issueAdminToken(env: Env): Promise<string> {
   const key = await getHmacKey(env);
   if (!key) {
-    throw new Error('لم يتم ضبط ADMIN_PASSWORD في إعدادات Cloudflare.');
+    throw new Error('لم يتم ضبط كلمة مرور الأدمن بعد.');
   }
   const payloadBytes = new TextEncoder().encode(
     JSON.stringify({ role: 'admin', exp: Date.now() + ADMIN_TOKEN_TTL_MS }),
@@ -521,46 +576,61 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     const authHeader = request.headers.get('authorization') || '';
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     const envPass = (env.ADMIN_PASSWORD || '').trim();
-    return json({
-      setupRequired: !envPass,
-      authenticated: await verifyAdminToken(token, env),
-    });
-  }
-
-  if (pathname === '/api/admin/claim' && method === 'POST') {
-    const envPass = (env.ADMIN_PASSWORD || '').trim();
-    if (envPass) {
-      return json({ error: 'تم تعيين كلمة مرور الأدمن مسبقاً. يرجى تسجيل الدخول.' }, 409);
-    }
     return json(
       {
-        error:
-          'على Cloudflare يجب إضافة المتغير ADMIN_PASSWORD داخل Settings > Variables and Secrets أو عبر أمر wrangler secret put ADMIN_PASSWORD.',
+        setupRequired: isAdminSetupRequired(env),
+        envConfigured: Boolean(envPass),
+        authenticated: await verifyAdminToken(token, env),
       },
-      400,
+      200,
+      { 'Cache-Control': 'no-store' },
     );
   }
 
+  if (pathname === '/api/admin/claim' && method === 'POST') {
+    if (!isAdminSetupRequired(env)) {
+      return json(
+        { error: 'تم تعيين كلمة مرور الأدمن مسبقاً. يرجى تسجيل الدخول.' },
+        409,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+    const body = (await request.json().catch(() => ({}))) as { password?: string };
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (password.trim().length < 6 || password.length > 128) {
+      return json(
+        { error: 'يجب أن تكون كلمة مرور الأدمن 6 أحرف على الأقل.' },
+        400,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+    const saltBytes = crypto.getRandomValues(new Uint8Array(16));
+    const saltHex = bytesToHex(saltBytes);
+    const hashHex = await pbkdf2HashHex(password, saltHex);
+    claimedAdminCredential = { saltHex, hashHex };
+    return json({ token: await issueAdminToken(env) }, 200, { 'Cache-Control': 'no-store' });
+  }
+
   if (pathname === '/api/admin/login' && method === 'POST') {
-    const envPass = (env.ADMIN_PASSWORD || '').trim();
-    if (!envPass) {
+    if (isAdminSetupRequired(env)) {
       return json(
         {
-          error: 'يرجى إضافة ADMIN_PASSWORD في إعدادات الأسرار على Cloudflare أولاً.',
+          error: 'يرجى تعيين كلمة مرور الأدمن أولاً.',
           setupRequired: true,
         },
         400,
+        { 'Cache-Control': 'no-store' },
       );
     }
     const body = (await request.json().catch(() => ({}))) as { password?: string };
     if (typeof body.password !== 'string' || !body.password) {
-      return json({ error: 'يرجى إدخال كلمة مرور الأدمن.' }, 400);
+      return json({ error: 'يرجى إدخال كلمة مرور الأدمن.' }, 400, { 'Cache-Control': 'no-store' });
     }
-    const ok = await timingSafeEqualStr(body.password, envPass);
+    const ok = await verifyAdminPassword(body.password, env);
     if (!ok) {
-      return json({ error: 'كلمة مرور الأدمن غير صحيحة.' }, 401);
+      return json({ error: 'كلمة مرور الأدمن غير صحيحة.' }, 401, { 'Cache-Control': 'no-store' });
     }
-    return json({ token: await issueAdminToken(env) });
+    return json({ token: await issueAdminToken(env) }, 200, { 'Cache-Control': 'no-store' });
   }
 
   // ===== Admin Encrypted Vault & Multi-AI / Multi-Supabase Routes =====
@@ -574,7 +644,10 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     const unauthorized = await requireAdmin(request, env);
     if (unauthorized) return unauthorized;
     try {
-      const master = getMasterKeyMaterial(hints, (env.ADMIN_PASSWORD || 'worker-vault').trim());
+      const master = getMasterKeyMaterial(
+        hints,
+        (env.ADMIN_PASSWORD || claimedAdminCredential?.hashHex || '').trim(),
+      );
       const encryptedBlob = await encryptVaultPayload(vaultSecrets, master);
       return json({ encryptedBlob });
     } catch (err) {
@@ -595,7 +668,10 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       if (!encryptedBlob || typeof encryptedBlob !== 'string') {
         return json({ error: 'الخزنة المشفرة غير صالحة.' }, 400);
       }
-      const master = getMasterKeyMaterial(hints, (env.ADMIN_PASSWORD || 'worker-vault').trim());
+      const master = getMasterKeyMaterial(
+        hints,
+        (env.ADMIN_PASSWORD || claimedAdminCredential?.hashHex || '').trim(),
+      );
       vaultSecrets = await decryptVaultPayload(encryptedBlob, master);
       return json(buildVaultPublicState(env));
     } catch {
@@ -614,22 +690,17 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     if (unauthorized) return unauthorized;
     try {
       const { password } = (await request.json().catch(() => ({}))) as { password?: string };
-      const envPass = (env.ADMIN_PASSWORD || '').trim();
-      if (!envPass || typeof password !== 'string' || !password) {
+      if (typeof password !== 'string' || !password || !(await verifyAdminPassword(password, env))) {
         return json(
           { error: 'يرجى إدخال كلمة مرور الأدمن الصحيحة لتأكيد تنزيل ملف التوكينات الكامل.' },
           401,
         );
       }
-      const ok = await timingSafeEqualStr(password, envPass);
-      if (!ok) {
-        return json(
-          { error: 'كلمة مرور الأدمن غير صحيحة.' },
-          401,
-        );
-      }
       const bundle = buildVaultFullExportBundle(vaultSecrets, hints);
-      const master = getMasterKeyMaterial(hints, (env.ADMIN_PASSWORD || 'worker-vault').trim());
+      const master = getMasterKeyMaterial(
+        hints,
+        (env.ADMIN_PASSWORD || claimedAdminCredential?.hashHex || '').trim(),
+      );
       const encryptedBlob = await encryptVaultPayload(vaultSecrets, master);
       return json({ ...bundle, encryptedBlob });
     } catch (err) {
