@@ -27,6 +27,7 @@ import {
   safeParseJsonResponse,
 } from '../lib/mediaProcessing';
 import { QuickAiKeyPromptCard } from './QuickAiKeyPromptCard';
+import { adminFetch } from '../lib/adminSession';
 
 interface DraftPublishEntry {
   draft: {
@@ -46,6 +47,8 @@ interface AdminMediaMatcherViewProps {
   onPublishProducts: (drafts: DraftPublishEntry[]) => Promise<void>;
   onOpenStorefront: () => void;
   onVaultChanged?: () => void | Promise<void>;
+  onAdminTokenRefreshed?: (token: string) => void;
+  onAdminSessionInvalid?: () => void;
 }
 
 interface AnalyzedFrameState extends VideoKeyframe {
@@ -115,6 +118,8 @@ export function AdminMediaMatcherView({
   onPublishProducts,
   onOpenStorefront,
   onVaultChanged,
+  onAdminTokenRefreshed,
+  onAdminSessionInvalid,
 }: AdminMediaMatcherViewProps) {
   // Video states
   const [videoFile, setVideoFile] = useState<File | null>(null);
@@ -181,7 +186,7 @@ export function AdminMediaMatcherView({
   };
 
   const handleExtractAndAnalyzeVideo = async () => {
-    if (!videoFile || !adminToken) return;
+    if (!videoFile) return;
     setNotice(null);
     setExtractingVideo(true);
     setExtractProgress({ done: 0, total: frameCountTarget });
@@ -224,7 +229,7 @@ export function AdminMediaMatcherView({
   };
 
   const analyzeVideoFrameList = async (targetFrames: AnalyzedFrameState[]) => {
-    if (!adminToken || targetFrames.length === 0) return;
+    if (targetFrames.length === 0) return;
     setAnalyzingVideo(true);
     setNotice(null);
     setKeyRequiredPrompt(null);
@@ -234,25 +239,32 @@ export function AdminMediaMatcherView({
 
       for (let start = 0; start < targetFrames.length; start += chunkSize) {
         const chunk = targetFrames.slice(start, start + chunkSize);
-        const res = await fetch('/api/admin/ai/analyze-video-codes', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${adminToken}`,
+        const res = await adminFetch(
+          '/api/admin/ai/analyze-video-codes',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              frames: chunk.map((f) => ({
+                id: f.id,
+                index: f.index,
+                timestampSec: f.timestampSec,
+                timestampLabel: f.timestampLabel,
+                base64: f.base64,
+                mimeType: f.mimeType,
+              })),
+              userNotes: videoNotes.trim(),
+              currency,
+            }),
           },
-          body: JSON.stringify({
-            frames: chunk.map((f) => ({
-              id: f.id,
-              index: f.index,
-              timestampSec: f.timestampSec,
-              timestampLabel: f.timestampLabel,
-              base64: f.base64,
-              mimeType: f.mimeType,
-            })),
-            userNotes: videoNotes.trim(),
-            currency,
-          }),
-        });
+          {
+            adminToken,
+            onTokenRefreshed: onAdminTokenRefreshed,
+            onSessionInvalid: onAdminSessionInvalid,
+          },
+        );
 
         const data = await safeParseJsonResponse<{
           results?: Array<{
@@ -380,7 +392,7 @@ export function AdminMediaMatcherView({
   };
 
   const handleExtractPhotoCodes = async () => {
-    if (!adminToken || uploadedPhotos.length === 0) return;
+    if (uploadedPhotos.length === 0) return;
     setAnalyzingPhotos(true);
     setNotice(null);
     setKeyRequiredPrompt(null);
@@ -392,23 +404,30 @@ export function AdminMediaMatcherView({
 
       for (let start = 0; start < uploadedPhotos.length; start += chunkSize) {
         const chunk = uploadedPhotos.slice(start, start + chunkSize);
-        const res = await fetch('/api/admin/ai/extract-image-codes', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${adminToken}`,
+        const res = await adminFetch(
+          '/api/admin/ai/extract-image-codes',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              images: chunk.map((p) => ({
+                id: p.id,
+                fileName: p.fileName,
+                base64: p.base64,
+                mimeType: p.mimeType,
+              })),
+              userNotes: photoNotes.trim(),
+              currency,
+            }),
           },
-          body: JSON.stringify({
-            images: chunk.map((p) => ({
-              id: p.id,
-              fileName: p.fileName,
-              base64: p.base64,
-              mimeType: p.mimeType,
-            })),
-            userNotes: photoNotes.trim(),
-            currency,
-          }),
-        });
+          {
+            adminToken,
+            onTokenRefreshed: onAdminTokenRefreshed,
+            onSessionInvalid: onAdminSessionInvalid,
+          },
+        );
 
         const data = await safeParseJsonResponse<{
           results?: Array<{
@@ -461,45 +480,52 @@ export function AdminMediaMatcherView({
   };
 
   const handleMatchImagesWithVideo = async () => {
-    if (!adminToken || videoFrames.length === 0 || uploadedPhotos.length === 0) return;
+    if (videoFrames.length === 0 || uploadedPhotos.length === 0) return;
     setMatchingBusy(true);
     setNotice(null);
     setKeyRequiredPrompt(null);
     try {
       const targetFrames = codedFrames.length > 0 ? codedFrames : videoFrames;
-      const res = await fetch('/api/admin/ai/match-images-with-video', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
+      const res = await adminFetch(
+        '/api/admin/ai/match-images-with-video',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            videoFrames: targetFrames.map((f) => ({
+              id: f.id,
+              timestampLabel: f.timestampLabel,
+              codes: splitCodesText(f.codesText),
+              productName: f.productName,
+              category: f.category,
+              detectedPrice: f.price,
+              description: f.description,
+              base64: f.base64,
+              mimeType: f.mimeType,
+            })),
+            uploadedImages: uploadedPhotos.map((p) => ({
+              id: p.id,
+              fileName: p.fileName,
+              codes: splitCodesText(p.codesText),
+              productName: p.productName,
+              category: p.category,
+              detectedPrice: p.price,
+              visualSignature: p.visualSignature,
+              description: p.description,
+              base64: p.base64,
+              mimeType: p.mimeType,
+            })),
+            userNotes: `${videoNotes} ${photoNotes}`.trim(),
+          }),
         },
-        body: JSON.stringify({
-          videoFrames: targetFrames.map((f) => ({
-            id: f.id,
-            timestampLabel: f.timestampLabel,
-            codes: splitCodesText(f.codesText),
-            productName: f.productName,
-            category: f.category,
-            detectedPrice: f.price,
-            description: f.description,
-            base64: f.base64,
-            mimeType: f.mimeType,
-          })),
-          uploadedImages: uploadedPhotos.map((p) => ({
-            id: p.id,
-            fileName: p.fileName,
-            codes: splitCodesText(p.codesText),
-            productName: p.productName,
-            category: p.category,
-            detectedPrice: p.price,
-            visualSignature: p.visualSignature,
-            description: p.description,
-            base64: p.base64,
-            mimeType: p.mimeType,
-          })),
-          userNotes: `${videoNotes} ${photoNotes}`.trim(),
-        }),
-      });
+        {
+          adminToken,
+          onTokenRefreshed: onAdminTokenRefreshed,
+          onSessionInvalid: onAdminSessionInvalid,
+        },
+      );
 
       const data = await safeParseJsonResponse<{
         summary?: string;
@@ -719,12 +745,14 @@ export function AdminMediaMatcherView({
 
       {keyRequiredPrompt !== null && (
         <QuickAiKeyPromptCard
-          isAdmin={Boolean(adminToken)}
+          isAdmin={true}
           adminToken={adminToken}
           errorText={keyRequiredPrompt}
           onDismiss={() => setKeyRequiredPrompt(null)}
           onVaultChanged={onVaultChanged}
           onOpenStorefront={onOpenStorefront}
+          onAdminTokenRefreshed={onAdminTokenRefreshed}
+          onAdminSessionInvalid={onAdminSessionInvalid}
           onKeyReady={async () => {
             setKeyRequiredPrompt(null);
             setNotice(null);

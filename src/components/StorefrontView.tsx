@@ -54,6 +54,8 @@ interface StorefrontViewProps {
   onOpenAssistant: () => void;
   onOpenMediaMatcher?: () => void;
   onVaultChanged?: () => void | Promise<void>;
+  onAdminTokenRefreshed?: (token: string) => void;
+  onAdminSessionInvalid?: () => void;
 }
 
 const CURRENCY_LABELS: Record<string, string> = {
@@ -82,6 +84,8 @@ export function StorefrontView({
   onOpenAssistant,
   onOpenMediaMatcher,
   onVaultChanged,
+  onAdminTokenRefreshed,
+  onAdminSessionInvalid,
 }: StorefrontViewProps) {
   const [selectedCategory, setSelectedCategory] = useState('الكل');
   const [searchQuery, setSearchQuery] = useState('');
@@ -592,6 +596,8 @@ export function StorefrontView({
                 setVisualError(null);
               }}
               onVaultChanged={onVaultChanged}
+              onAdminTokenRefreshed={onAdminTokenRefreshed}
+              onAdminSessionInvalid={onAdminSessionInvalid}
               onKeyReady={async () => {
                 setVisualKeyRequired(false);
                 setVisualError(null);

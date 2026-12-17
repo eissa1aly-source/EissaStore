@@ -40,6 +40,7 @@ import {
 import { TokenInputWithPaste } from './TokenInputWithPaste';
 import { BackupAndDriveHub } from './BackupAndDriveHub';
 import { FREE_AI_CLIENT_PRESETS } from './QuickAiKeyPromptCard';
+import { adminFetch } from '../lib/adminSession';
 
 export type VaultAiProvider = 'gemini' | 'groq' | 'openai_compatible';
 export type AiKeyStatus = 'healthy' | 'rate_limited' | 'error' | 'untested';
@@ -253,6 +254,7 @@ interface AdminVaultPanelProps {
   inquiries?: CustomerInquiryItem[];
   storeProfile?: StoreProfileItem;
   onOpenFreeCloudTab?: () => void;
+  onAdminTokenRefreshed?: (token: string) => void;
   onAdminSessionInvalid?: () => void;
 }
 
@@ -503,6 +505,7 @@ export function AdminVaultPanel({
   inquiries = [],
   storeProfile = DEFAULT_STORE_PROFILE,
   onOpenFreeCloudTab,
+  onAdminTokenRefreshed,
   onAdminSessionInvalid,
 }: AdminVaultPanelProps) {
   const [aiKeys, setAiKeys] = useState<PublicAiKeyView[]>([]);
@@ -632,9 +635,18 @@ export function AdminVaultPanel({
   const authHeaders = useCallback(
     () => ({
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${adminToken || ''}`,
     }),
-    [adminToken],
+    [],
+  );
+
+  const vaultFetch = useCallback(
+    (input: RequestInfo | URL, init: RequestInit = {}) =>
+      adminFetch(input, init, {
+        adminToken,
+        onTokenRefreshed: onAdminTokenRefreshed,
+        onSessionInvalid: onAdminSessionInvalid,
+      }),
+    [adminToken, onAdminTokenRefreshed, onAdminSessionInvalid],
   );
 
   const triggerEnvDownload = (filename: string, content: string) => {
@@ -692,11 +704,8 @@ export function AdminVaultPanel({
     envText: string;
     totalSavedCount: number;
   }> => {
-    if (!adminToken) {
-      throw new Error('يرجى تسجيل دخول الأدمن أولاً لتنزيل ملف المتغيرات بالقيم.');
-    }
-    const res = await fetch('/api/admin/vault/export-env', {
-      headers: { Authorization: `Bearer ${adminToken}` },
+    const res = await vaultFetch('/api/admin/vault/export-env', {
+      method: 'GET',
     });
     const data = (await res.json()) as {
       envText?: string;
@@ -704,7 +713,6 @@ export function AdminVaultPanel({
       error?: string;
     };
     if (res.status === 401) {
-      onAdminSessionInvalid?.();
       throw new Error('SESSION_REAUTH');
     }
     if (!res.ok || !data.envText) {
@@ -795,15 +803,12 @@ export function AdminVaultPanel({
   }, []);
 
   const fetchVaultState = useCallback(async () => {
-    if (!adminToken) return;
     setLoading(true);
     try {
-      const res = await fetch('/api/admin/vault', {
+      const res = await vaultFetch('/api/admin/vault', {
         cache: 'no-store',
-        headers: { Authorization: `Bearer ${adminToken}` },
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as VaultStateResponse;
@@ -818,18 +823,15 @@ export function AdminVaultPanel({
     } finally {
       setLoading(false);
     }
-  }, [adminToken, applyState, onAdminSessionInvalid]);
+  }, [vaultFetch, applyState]);
 
   const fetchRevealSecrets = useCallback(async () => {
-    if (!adminToken) return;
     setRevealLoading(true);
     try {
-      const res = await fetch('/api/admin/vault/reveal', {
+      const res = await vaultFetch('/api/admin/vault/reveal', {
         cache: 'no-store',
-        headers: { Authorization: `Bearer ${adminToken}` },
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as AdminRevealPayload & { error?: string };
@@ -844,20 +846,19 @@ export function AdminVaultPanel({
     } finally {
       setRevealLoading(false);
     }
-  }, [adminToken, onAdminSessionInvalid]);
+  }, [vaultFetch]);
 
   const handleSyncVaultToDb = async () => {
-    if (!adminToken || busyAction) return;
+    if (busyAction) return;
     setBusyAction('sync-db');
     setFeedback(null);
     try {
-      const res = await fetch('/api/admin/vault/sync-db', {
+      const res = await vaultFetch('/api/admin/vault/sync-db', {
         method: 'POST',
         cache: 'no-store',
         headers: authHeaders(),
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as VaultStateResponse;
@@ -893,15 +894,12 @@ export function AdminVaultPanel({
   };
 
   const fetchFreeModels = useCallback(async () => {
-    if (!adminToken) return;
     setFreeModelsLoading(true);
     try {
-      const res = await fetch('/api/admin/vault/free-models', {
+      const res = await vaultFetch('/api/admin/vault/free-models', {
         cache: 'no-store',
-        headers: { Authorization: `Bearer ${adminToken}` },
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as FreeModelsCatalogResponse;
@@ -915,21 +913,20 @@ export function AdminVaultPanel({
     } finally {
       setFreeModelsLoading(false);
     }
-  }, [adminToken, onAdminSessionInvalid]);
+  }, [vaultFetch]);
 
   const handleProbeFreeModels = async (providerId?: string) => {
-    if (!adminToken || probingProviderId) return;
+    if (probingProviderId) return;
     setProbingProviderId(providerId || '__ALL__');
     setFeedback(null);
     try {
-      const res = await fetch('/api/admin/vault/free-models/probe', {
+      const res = await vaultFetch('/api/admin/vault/free-models/probe', {
         method: 'POST',
         cache: 'no-store',
         headers: authHeaders(),
         body: JSON.stringify(providerId ? { providerId } : {}),
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as FreeModelsCatalogResponse;
@@ -959,17 +956,16 @@ export function AdminVaultPanel({
   };
 
   const handleAdoptFreeModel = async (keyId: string, modelId: string, providerLabel: string) => {
-    if (!adminToken || busyAction) return;
+    if (busyAction) return;
     setBusyAction(`adopt-model-${modelId}`);
     setFeedback(null);
     try {
-      const res = await fetch(`/api/admin/vault/ai-keys/${encodeURIComponent(keyId)}`, {
+      const res = await vaultFetch(`/api/admin/vault/ai-keys/${encodeURIComponent(keyId)}`, {
         method: 'PATCH',
         headers: authHeaders(),
         body: JSON.stringify({ model: modelId }),
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as VaultStateResponse & {
@@ -997,17 +993,16 @@ export function AdminVaultPanel({
   };
 
   const handleAutoRepairAllAiKeys = async () => {
-    if (!adminToken || busyAction) return;
+    if (busyAction) return;
     setBusyAction('auto-repair-all');
     setFeedback(null);
     try {
-      const res = await fetch('/api/admin/vault/ai-keys/auto-repair-all', {
+      const res = await vaultFetch('/api/admin/vault/ai-keys/auto-repair-all', {
         method: 'POST',
         cache: 'no-store',
         headers: authHeaders(),
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as VaultStateResponse & {
@@ -1037,17 +1032,16 @@ export function AdminVaultPanel({
   };
 
   const handleAutoRepairSingleKey = async (keyId: string) => {
-    if (!adminToken || busyAction) return;
+    if (busyAction) return;
     setBusyAction(`repair-key-${keyId}`);
     setFeedback(null);
     try {
-      const res = await fetch(`/api/admin/vault/ai-keys/${encodeURIComponent(keyId)}/auto-repair`, {
+      const res = await vaultFetch(`/api/admin/vault/ai-keys/${encodeURIComponent(keyId)}/auto-repair`, {
         method: 'POST',
         cache: 'no-store',
         headers: authHeaders(),
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as VaultStateResponse & {
@@ -1072,18 +1066,17 @@ export function AdminVaultPanel({
 
   const handleSaveSystemOverride = async (e: React.FormEvent, varKey: string) => {
     e.preventDefault();
-    if (!adminToken || !overrideSystemVal.trim() || busyAction) return;
+    if (!overrideSystemVal.trim() || busyAction) return;
     setBusyAction(`override-${varKey}`);
     setFeedback(null);
     try {
-      const res = await fetch('/api/admin/vault/system-override', {
+      const res = await vaultFetch('/api/admin/vault/system-override', {
         method: 'POST',
         cache: 'no-store',
         headers: authHeaders(),
         body: JSON.stringify({ key: varKey, value: overrideSystemVal.trim() }),
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as VaultStateResponse & {
@@ -1142,7 +1135,7 @@ export function AdminVaultPanel({
     setBusyAction('add-var');
     setFeedback(null);
     try {
-      const res = await fetch('/api/admin/vault/variables', {
+      const res = await vaultFetch('/api/admin/vault/variables', {
         method: 'POST',
         headers: authHeaders(),
         body: JSON.stringify({
@@ -1156,7 +1149,6 @@ export function AdminVaultPanel({
         }),
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as VaultStateResponse;
@@ -1210,7 +1202,7 @@ export function AdminVaultPanel({
     setBusyAction(`edit-var-${varId}`);
     setFeedback(null);
     try {
-      const res = await fetch(`/api/admin/vault/variables/${encodeURIComponent(varId)}`, {
+      const res = await vaultFetch(`/api/admin/vault/variables/${encodeURIComponent(varId)}`, {
         method: 'PATCH',
         headers: authHeaders(),
         body: JSON.stringify({
@@ -1224,7 +1216,6 @@ export function AdminVaultPanel({
         }),
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as VaultStateResponse;
@@ -1249,12 +1240,11 @@ export function AdminVaultPanel({
     setBusyAction(`del-var-${varId}`);
     setFeedback(null);
     try {
-      const res = await fetch(`/api/admin/vault/variables/${encodeURIComponent(varId)}`, {
+      const res = await vaultFetch(`/api/admin/vault/variables/${encodeURIComponent(varId)}`, {
         method: 'DELETE',
         headers: authHeaders(),
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as VaultStateResponse;
@@ -1278,7 +1268,7 @@ export function AdminVaultPanel({
     setBusyAction('save-meta');
     setFeedback(null);
     try {
-      const res = await fetch('/api/admin/vault/meta-channels', {
+      const res = await vaultFetch('/api/admin/vault/meta-channels', {
         method: 'POST',
         headers: authHeaders(),
         body: JSON.stringify({
@@ -1290,7 +1280,6 @@ export function AdminVaultPanel({
         }),
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as PublicMetaChannelsView & { error?: string };
@@ -1345,13 +1334,12 @@ export function AdminVaultPanel({
     setBusyAction('bulk-import');
     setFeedback(null);
     try {
-      const res = await fetch('/api/admin/vault/bulk-import', {
+      const res = await vaultFetch('/api/admin/vault/bulk-import', {
         method: 'POST',
         headers: authHeaders(),
         body: JSON.stringify({ entries }),
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as VaultStateResponse & {
@@ -1383,7 +1371,7 @@ export function AdminVaultPanel({
     setBusyAction('add-key');
     setFeedback(null);
     try {
-      const res = await fetch('/api/admin/vault/ai-keys', {
+      const res = await vaultFetch('/api/admin/vault/ai-keys', {
         method: 'POST',
         headers: authHeaders(),
         body: JSON.stringify({
@@ -1397,7 +1385,6 @@ export function AdminVaultPanel({
         }),
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as VaultStateResponse & {
@@ -1429,17 +1416,16 @@ export function AdminVaultPanel({
   };
 
   const handleScanAllAiKeys = async () => {
-    if (busyAction || !adminToken) return;
+    if (busyAction) return;
     setBusyAction('scan-all-keys');
     setFeedback(null);
     try {
-      const res = await fetch('/api/admin/vault/ai-keys/scan-all', {
+      const res = await vaultFetch('/api/admin/vault/ai-keys/scan-all', {
         method: 'POST',
         cache: 'no-store',
         headers: authHeaders(),
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as VaultStateResponse & {
@@ -1476,12 +1462,11 @@ export function AdminVaultPanel({
     setBusyAction(`test-key-${id}`);
     setFeedback(null);
     try {
-      const res = await fetch(`/api/admin/vault/ai-keys/${encodeURIComponent(id)}/test`, {
+      const res = await vaultFetch(`/api/admin/vault/ai-keys/${encodeURIComponent(id)}/test`, {
         method: 'POST',
         headers: authHeaders(),
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as VaultStateResponse & {
@@ -1507,13 +1492,12 @@ export function AdminVaultPanel({
     if (busyAction || key.source === 'env') return;
     setBusyAction(`toggle-key-${key.id}`);
     try {
-      const res = await fetch(`/api/admin/vault/ai-keys/${encodeURIComponent(key.id)}`, {
+      const res = await vaultFetch(`/api/admin/vault/ai-keys/${encodeURIComponent(key.id)}`, {
         method: 'PATCH',
         headers: authHeaders(),
         body: JSON.stringify({ enabled: !key.enabled }),
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as VaultStateResponse;
@@ -1532,12 +1516,11 @@ export function AdminVaultPanel({
     setBusyAction(`del-key-${id}`);
     setFeedback(null);
     try {
-      const res = await fetch(`/api/admin/vault/ai-keys/${encodeURIComponent(id)}`, {
+      const res = await vaultFetch(`/api/admin/vault/ai-keys/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         headers: authHeaders(),
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as VaultStateResponse;
@@ -1558,7 +1541,7 @@ export function AdminVaultPanel({
     setBusyAction('add-db');
     setFeedback(null);
     try {
-      const res = await fetch('/api/admin/vault/databases', {
+      const res = await vaultFetch('/api/admin/vault/databases', {
         method: 'POST',
         headers: authHeaders(),
         body: JSON.stringify({
@@ -1571,7 +1554,6 @@ export function AdminVaultPanel({
         }),
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as VaultStateResponse;
@@ -1601,12 +1583,11 @@ export function AdminVaultPanel({
     setBusyAction(`check-db-${id}`);
     setFeedback(null);
     try {
-      const res = await fetch(`/api/admin/vault/databases/${encodeURIComponent(id)}/check`, {
+      const res = await vaultFetch(`/api/admin/vault/databases/${encodeURIComponent(id)}/check`, {
         method: 'POST',
         headers: authHeaders(),
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as VaultStateResponse;
@@ -1629,13 +1610,12 @@ export function AdminVaultPanel({
     const nextPriority = Math.max(1, db.priority + delta);
     setBusyAction(`prio-db-${db.id}`);
     try {
-      const res = await fetch(`/api/admin/vault/databases/${encodeURIComponent(db.id)}`, {
+      const res = await vaultFetch(`/api/admin/vault/databases/${encodeURIComponent(db.id)}`, {
         method: 'PATCH',
         headers: authHeaders(),
         body: JSON.stringify({ priority: nextPriority }),
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as VaultStateResponse;
@@ -1654,12 +1634,11 @@ export function AdminVaultPanel({
     setBusyAction(`del-db-${id}`);
     setFeedback(null);
     try {
-      const res = await fetch(`/api/admin/vault/databases/${encodeURIComponent(id)}`, {
+      const res = await vaultFetch(`/api/admin/vault/databases/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         headers: authHeaders(),
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as VaultStateResponse;
@@ -1694,7 +1673,7 @@ export function AdminVaultPanel({
     setBusyAction(`edit-db-${dbId}`);
     setFeedback(null);
     try {
-      const res = await fetch(`/api/admin/vault/databases/${encodeURIComponent(dbId)}`, {
+      const res = await vaultFetch(`/api/admin/vault/databases/${encodeURIComponent(dbId)}`, {
         method: 'PATCH',
         headers: authHeaders(),
         body: JSON.stringify({
@@ -1707,7 +1686,6 @@ export function AdminVaultPanel({
         }),
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as VaultStateResponse;
@@ -1757,7 +1735,7 @@ export function AdminVaultPanel({
     setBusyAction(`edit-key-${keyId}`);
     setFeedback(null);
     try {
-      const res = await fetch(`/api/admin/vault/ai-keys/${encodeURIComponent(keyId)}`, {
+      const res = await vaultFetch(`/api/admin/vault/ai-keys/${encodeURIComponent(keyId)}`, {
         method: 'PATCH',
         headers: authHeaders(),
         body: JSON.stringify({
@@ -1771,7 +1749,6 @@ export function AdminVaultPanel({
         }),
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as VaultStateResponse & {
@@ -1826,7 +1803,7 @@ export function AdminVaultPanel({
     setBusyAction('ai-diagnose');
     setFeedback(null);
     try {
-      const res = await fetch('/api/admin/vault/ai-diagnose', {
+      const res = await vaultFetch('/api/admin/vault/ai-diagnose', {
         method: 'POST',
         headers: authHeaders(),
         body: JSON.stringify({
@@ -1837,7 +1814,6 @@ export function AdminVaultPanel({
         }),
       });
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as AiDiagnoseResult & { error?: string };
@@ -4147,6 +4123,7 @@ export function AdminVaultPanel({
             await onVaultChanged();
           }}
           onOpenFreeCloudTab={onOpenFreeCloudTab}
+          onAdminTokenRefreshed={onAdminTokenRefreshed}
           onAdminSessionInvalid={onAdminSessionInvalid}
         />
       )}

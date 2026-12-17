@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { TokenInputWithPaste } from './TokenInputWithPaste';
+import { adminFetch } from '../lib/adminSession';
 
 export interface FreeAiPresetOption {
   id: string;
@@ -134,6 +135,8 @@ interface QuickAiKeyPromptCardProps {
   onVaultChanged?: () => void | Promise<void>;
   onOpenStorefront?: () => void;
   onOpenAdminLogin?: () => void;
+  onAdminTokenRefreshed?: (token: string) => void;
+  onAdminSessionInvalid?: () => void;
 }
 
 export function QuickAiKeyPromptCard({
@@ -145,6 +148,8 @@ export function QuickAiKeyPromptCard({
   onVaultChanged,
   onOpenStorefront,
   onOpenAdminLogin,
+  onAdminTokenRefreshed,
+  onAdminSessionInvalid,
 }: QuickAiKeyPromptCardProps) {
   const [selectedPresetId, setSelectedPresetId] = useState<string>('groq');
   const [apiKey, setApiKey] = useState('');
@@ -162,18 +167,25 @@ export function QuickAiKeyPromptCard({
     FREE_AI_CLIENT_PRESETS.find((p) => p.id === selectedPresetId) || FREE_AI_CLIENT_PRESETS[0];
 
   const handleScanAllKeys = async () => {
-    if (!adminToken || scanning || saving) return;
+    if (!isAdmin || scanning || saving) return;
     setScanning(true);
     setStatusMessage(null);
     try {
-      const res = await fetch('/api/admin/vault/ai-keys/scan-all', {
-        method: 'POST',
-        cache: 'no-store',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
+      const res = await adminFetch(
+        '/api/admin/vault/ai-keys/scan-all',
+        {
+          method: 'POST',
+          cache: 'no-store',
+          headers: {
+            'Content-Type': 'application/json',
+          },
         },
-      });
+        {
+          adminToken,
+          onTokenRefreshed: onAdminTokenRefreshed,
+          onSessionInvalid: onAdminSessionInvalid,
+        },
+      );
       const data = (await res.json()) as {
         error?: string;
         scanSummary?: { total: number; working: number; failed: number };
@@ -213,7 +225,7 @@ export function QuickAiKeyPromptCard({
 
   const handleSaveAndRetry = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!adminToken || !apiKey.trim() || saving || scanning) return;
+    if (!isAdmin || !apiKey.trim() || saving || scanning) return;
 
     const effectiveBaseUrl =
       selectedPresetId === 'custom' ? customBaseUrl.trim() : activePreset.baseUrl;
@@ -230,22 +242,29 @@ export function QuickAiKeyPromptCard({
     setSaving(true);
     setStatusMessage(null);
     try {
-      const res = await fetch('/api/admin/vault/ai-keys', {
-        method: 'POST',
-        cache: 'no-store',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
+      const res = await adminFetch(
+        '/api/admin/vault/ai-keys',
+        {
+          method: 'POST',
+          cache: 'no-store',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            label: activePreset.label,
+            provider: activePreset.provider,
+            apiKey: apiKey.trim(),
+            baseUrl: activePreset.provider === 'openai_compatible' ? effectiveBaseUrl : undefined,
+            model: effectiveModel || undefined,
+            priority: 1,
+          }),
         },
-        body: JSON.stringify({
-          label: activePreset.label,
-          provider: activePreset.provider,
-          apiKey: apiKey.trim(),
-          baseUrl: activePreset.provider === 'openai_compatible' ? effectiveBaseUrl : undefined,
-          model: effectiveModel || undefined,
-          priority: 1,
-        }),
-      });
+        {
+          adminToken,
+          onTokenRefreshed: onAdminTokenRefreshed,
+          onSessionInvalid: onAdminSessionInvalid,
+        },
+      );
       const data = (await res.json()) as {
         error?: string;
         testResult?: { ok: boolean; error?: string };
@@ -278,7 +297,7 @@ export function QuickAiKeyPromptCard({
     }
   };
 
-  if (!isAdmin || !adminToken) {
+  if (!isAdmin) {
     return (
       <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 rounded-2xl p-4 sm:p-5 space-y-3">
         <div className="flex items-start justify-between gap-3">

@@ -46,6 +46,7 @@ import {
   safeParseJsonResponse,
 } from '../lib/mediaProcessing';
 import { QuickAiKeyPromptCard } from './QuickAiKeyPromptCard';
+import { adminFetch } from '../lib/adminSession';
 
 interface ExtractedProductDraft {
   name: string;
@@ -104,6 +105,8 @@ interface StoreAssistantViewProps {
   onOpenFreeModelsTab?: () => void;
   onOpenAdminLogin?: () => void;
   onVaultChanged?: () => void | Promise<void>;
+  onAdminTokenRefreshed?: (token: string) => void;
+  onAdminSessionInvalid?: () => void;
 }
 
 interface PublicFreeModelItem {
@@ -184,6 +187,8 @@ export function StoreAssistantView({
   onOpenFreeModelsTab,
   onOpenAdminLogin,
   onVaultChanged,
+  onAdminTokenRefreshed,
+  onAdminSessionInvalid,
 }: StoreAssistantViewProps) {
   const [conversations, setConversations] = useState<ConversationItem[]>([]);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
@@ -560,10 +565,6 @@ export function StoreAssistantView({
     setErrorMsg(null);
 
     if (files.length > 1 && isAdmin) {
-      if (!adminToken) {
-        setErrorMsg('تحليل ورفع مجموعة صور متاح للأدمن بعد تسجيل الدخول.');
-        return;
-      }
       setAnalyzingMedia(true);
       try {
         const compressed = await Promise.all(
@@ -589,22 +590,29 @@ export function StoreAssistantView({
         const fetchAndAppendBatch = async () => {
           setAnalyzingMedia(true);
           try {
-            const res = await fetch('/api/admin/ai/extract-image-codes', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${adminToken}`,
+            const res = await adminFetch(
+              '/api/admin/ai/extract-image-codes',
+              {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                  currency: storeProfile.currency,
+                  images: compressed.map((img) => ({
+                    id: img.id,
+                    fileName: img.fileName,
+                    mimeType: img.mimeType,
+                    base64: img.base64,
+                  })),
+                }),
               },
-              body: JSON.stringify({
-                currency: storeProfile.currency,
-                images: compressed.map((img) => ({
-                  id: img.id,
-                  fileName: img.fileName,
-                  mimeType: img.mimeType,
-                  base64: img.base64,
-                })),
-              }),
-            });
+              {
+                adminToken,
+                onTokenRefreshed: onAdminTokenRefreshed,
+                onSessionInvalid: onAdminSessionInvalid,
+              },
+            );
             const data = await safeParseJsonResponse<{
               summary?: string;
               results?: Array<{
@@ -713,11 +721,6 @@ export function StoreAssistantView({
       return;
     }
 
-    if (!adminToken) {
-      setErrorMsg('انتهت جلسة الأدمن، يرجى تسجيل الدخول مرة أخرى للمتابعة.');
-      return;
-    }
-
     setAnalyzingMedia(true);
     setErrorMsg(null);
     setKeyRequiredPrompt(null);
@@ -741,20 +744,27 @@ export function StoreAssistantView({
       const fetchAndAppendSingle = async () => {
         setAnalyzingMedia(true);
         try {
-          const res = await fetch('/api/store/analyze-media', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${adminToken}`,
+          const res = await adminFetch(
+            '/api/store/analyze-media',
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                mediaBase64: target.base64,
+                mimeType: target.mimeType,
+                fileName: target.fileName,
+                currency: storeProfile.currency,
+                prompt: 'حلل صورة المنتج واقترح اسماً وتصنيفاً وسعراً ووصفاً جاهزاً للنشر في المتجر.',
+              }),
             },
-            body: JSON.stringify({
-              mediaBase64: target.base64,
-              mimeType: target.mimeType,
-              fileName: target.fileName,
-              currency: storeProfile.currency,
-              prompt: 'حلل صورة المنتج واقترح اسماً وتصنيفاً وسعراً ووصفاً جاهزاً للنشر في المتجر.',
-            }),
-          });
+            {
+              adminToken,
+              onTokenRefreshed: onAdminTokenRefreshed,
+              onSessionInvalid: onAdminSessionInvalid,
+            },
+          );
           const data = await safeParseJsonResponse<{
             summary?: string;
             products?: ExtractedProductDraft[];
@@ -795,7 +805,7 @@ export function StoreAssistantView({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    if (kind === 'video' && (!isAdmin || !adminToken)) {
+    if (kind === 'video' && !isAdmin) {
       setErrorMsg('رفع الفيديوهات لاستخراج المنتجات متاح للأدمن فقط.');
       return;
     }
@@ -832,25 +842,32 @@ export function StoreAssistantView({
         const fetchAndAppendVideo = async () => {
           setAnalyzingMedia(true);
           try {
-            const res = await fetch('/api/admin/ai/analyze-video-codes', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${adminToken}`,
+            const res = await adminFetch(
+              '/api/admin/ai/analyze-video-codes',
+              {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                  currency: storeProfile.currency,
+                  userNotes: input.trim(),
+                  frames: frames.map((f) => ({
+                    id: f.id,
+                    index: f.index,
+                    timestampSec: f.timestampSec,
+                    timestampLabel: f.timestampLabel,
+                    mimeType: f.mimeType,
+                    base64: f.base64,
+                  })),
+                }),
               },
-              body: JSON.stringify({
-                currency: storeProfile.currency,
-                userNotes: input.trim(),
-                frames: frames.map((f) => ({
-                  id: f.id,
-                  index: f.index,
-                  timestampSec: f.timestampSec,
-                  timestampLabel: f.timestampLabel,
-                  mimeType: f.mimeType,
-                  base64: f.base64,
-                })),
-              }),
-            });
+              {
+                adminToken,
+                onTokenRefreshed: onAdminTokenRefreshed,
+                onSessionInvalid: onAdminSessionInvalid,
+              },
+            );
             const data = await safeParseJsonResponse<{
               summary?: string;
               results?: Array<{
@@ -982,22 +999,29 @@ export function StoreAssistantView({
       const fetchAndAppendDoc = async () => {
         setAnalyzingMedia(true);
         try {
-          if (isAdmin && adminToken) {
-            const res = await fetch('/api/store/analyze-media', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${adminToken}`,
+          if (isAdmin) {
+            const res = await adminFetch(
+              '/api/store/analyze-media',
+              {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                  mediaBase64,
+                  mimeType: file.type || (kind === 'audio' ? 'audio/mp3' : 'application/pdf'),
+                  textContent,
+                  fileName: file.name,
+                  currency: storeProfile.currency,
+                  prompt: input.trim(),
+                }),
               },
-              body: JSON.stringify({
-                mediaBase64,
-                mimeType: file.type || (kind === 'audio' ? 'audio/mp3' : 'application/pdf'),
-                textContent,
-                fileName: file.name,
-                currency: storeProfile.currency,
-                prompt: input.trim(),
-              }),
-            });
+              {
+                adminToken,
+                onTokenRefreshed: onAdminTokenRefreshed,
+                onSessionInvalid: onAdminSessionInvalid,
+              },
+            );
             const data = await safeParseJsonResponse<{
               summary?: string;
               products?: ExtractedProductDraft[];
@@ -1770,6 +1794,8 @@ export function StoreAssistantView({
               onVaultChanged={onVaultChanged}
               onOpenStorefront={onOpenStorefront}
               onOpenAdminLogin={onOpenAdminLogin}
+              onAdminTokenRefreshed={onAdminTokenRefreshed}
+              onAdminSessionInvalid={onAdminSessionInvalid}
               onKeyReady={async () => {
                 setKeyRequiredPrompt(null);
                 setErrorMsg(null);

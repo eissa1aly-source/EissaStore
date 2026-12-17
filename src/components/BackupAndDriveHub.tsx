@@ -42,6 +42,7 @@ import {
   type DriveFileItem,
 } from '../lib/googleDrive';
 import { listAllLocalImages } from '../lib/localMediaStore';
+import { adminFetch } from '../lib/adminSession';
 
 interface BackupAndDriveHubProps {
   adminToken: string | null;
@@ -53,6 +54,7 @@ interface BackupAndDriveHubProps {
   storeProfile: StoreProfileItem;
   onVaultRestored: () => Promise<void>;
   onOpenFreeCloudTab?: () => void;
+  onAdminTokenRefreshed?: (token: string) => void;
   onAdminSessionInvalid?: () => void;
 }
 
@@ -157,6 +159,7 @@ export function BackupAndDriveHub({
   storeProfile,
   onVaultRestored,
   onOpenFreeCloudTab,
+  onAdminTokenRefreshed,
   onAdminSessionInvalid,
 }: BackupAndDriveHubProps) {
   const [driveToken, setDriveToken] = useState<string | null>(() => getDriveAccessToken());
@@ -318,14 +321,18 @@ export function BackupAndDriveHub({
 
   // === Vault Export Handlers ===
   const handleDownloadEncryptedVault = async (toDrive = false) => {
-    if (!adminToken) return;
     setNotice(null);
     try {
-      const res = await fetch('/api/admin/vault/export-encrypted', {
-        headers: { Authorization: `Bearer ${adminToken}` },
-      });
+      const res = await adminFetch(
+        '/api/admin/vault/export-encrypted',
+        { method: 'GET' },
+        {
+          adminToken,
+          onTokenRefreshed: onAdminTokenRefreshed,
+          onSessionInvalid: onAdminSessionInvalid,
+        },
+      );
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as { encryptedBlob?: string; error?: string };
@@ -359,19 +366,23 @@ export function BackupAndDriveHub({
   };
 
   const handlePrepareFullBundle = async () => {
-    if (!adminToken || unlockBusy) return;
+    if (unlockBusy) return;
     setUnlockBusy(true);
     setNotice(null);
     try {
-      const res = await fetch('/api/admin/vault/export-bundle', {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${adminToken}`,
+      const res = await adminFetch(
+        '/api/admin/vault/export-bundle',
+        {
+          method: 'GET',
+          cache: 'no-store',
         },
-        cache: 'no-store',
-      });
+        {
+          adminToken,
+          onTokenRefreshed: onAdminTokenRefreshed,
+          onSessionInvalid: onAdminSessionInvalid,
+        },
+      );
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as ExportBundleResponse;
@@ -396,7 +407,7 @@ export function BackupAndDriveHub({
   const handleRestoreVaultFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file || !adminToken) return;
+    if (!file) return;
     setNotice(null);
     try {
       const text = await file.text();
@@ -410,16 +421,22 @@ export function BackupAndDriveHub({
           metaChannels?: unknown;
         };
         if (parsed.encryptedBlob && typeof parsed.encryptedBlob === 'string') {
-          const res = await fetch('/api/admin/vault/import-encrypted', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${adminToken}`,
+          const res = await adminFetch(
+            '/api/admin/vault/import-encrypted',
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ encryptedBlob: parsed.encryptedBlob }),
             },
-            body: JSON.stringify({ encryptedBlob: parsed.encryptedBlob }),
-          });
+            {
+              adminToken,
+              onTokenRefreshed: onAdminTokenRefreshed,
+              onSessionInvalid: onAdminSessionInvalid,
+            },
+          );
           if (res.status === 401) {
-            onAdminSessionInvalid?.();
             return;
           }
           const data = (await res.json()) as { error?: string };
@@ -428,16 +445,22 @@ export function BackupAndDriveHub({
           setNotice({ type: 'ok', text: `تمت استعادة النسخة المشفرة من "${file.name}" بنجاح.` });
           return;
         }
-        const res = await fetch('/api/admin/vault/bulk-import', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${adminToken}`,
+        const res = await adminFetch(
+          '/api/admin/vault/bulk-import',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ jsonBundle: parsed }),
           },
-          body: JSON.stringify({ jsonBundle: parsed }),
-        });
+          {
+            adminToken,
+            onTokenRefreshed: onAdminTokenRefreshed,
+            onSessionInvalid: onAdminSessionInvalid,
+          },
+        );
         if (res.status === 401) {
-          onAdminSessionInvalid?.();
           return;
         }
         const data = (await res.json()) as { importedCount?: number; error?: string };
@@ -473,16 +496,22 @@ export function BackupAndDriveHub({
       if (entries.length === 0) {
         throw new Error('لم يتم العثور على أسطر KEY=VALUE صالحة داخل الملف.');
       }
-      const res = await fetch('/api/admin/vault/bulk-import', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
+      const res = await adminFetch(
+        '/api/admin/vault/bulk-import',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ entries }),
         },
-        body: JSON.stringify({ entries }),
-      });
+        {
+          adminToken,
+          onTokenRefreshed: onAdminTokenRefreshed,
+          onSessionInvalid: onAdminSessionInvalid,
+        },
+      );
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as { importedCount?: number; error?: string };

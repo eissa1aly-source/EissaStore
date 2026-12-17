@@ -38,6 +38,7 @@ import { AdminVaultPanel } from './AdminVaultPanel';
 import { TokenInputWithPaste } from './TokenInputWithPaste';
 import { QuickAiKeyPromptCard } from './QuickAiKeyPromptCard';
 import { isAiKeyRequiredClientError, safeParseJsonResponse } from '../lib/mediaProcessing';
+import { adminFetch } from '../lib/adminSession';
 
 interface ChannelsAndOrdersViewProps {
   adminToken: string | null;
@@ -65,6 +66,7 @@ interface ChannelsAndOrdersViewProps {
     recordCount: number;
   };
   onVaultChanged: () => Promise<void> | void;
+  onAdminTokenRefreshed?: (token: string) => void;
   onAdminSessionInvalid?: () => void;
   onIssueInvoiceFromOrder?: (order: StoreOrderItem) => void;
 }
@@ -178,6 +180,7 @@ export function ChannelsAndOrdersView({
   whatsappWebhookConfigured,
   firebaseMetrics,
   onVaultChanged,
+  onAdminTokenRefreshed,
   onAdminSessionInvalid,
   onIssueInvoiceFromOrder,
 }: ChannelsAndOrdersViewProps) {
@@ -258,13 +261,17 @@ export function ChannelsAndOrdersView({
   }, [storeProfile]);
 
   const fetchMetaChannelsView = useCallback(async () => {
-    if (!adminToken) return;
     try {
-      const res = await fetch('/api/admin/vault/meta-channels', {
-        headers: { Authorization: `Bearer ${adminToken}` },
-      });
+      const res = await adminFetch(
+        '/api/admin/vault/meta-channels',
+        { method: 'GET' },
+        {
+          adminToken,
+          onTokenRefreshed: onAdminTokenRefreshed,
+          onSessionInvalid: onAdminSessionInvalid,
+        },
+      );
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       if (res.ok) {
@@ -276,7 +283,7 @@ export function ChannelsAndOrdersView({
     } catch {
       // ignore initial check errors
     }
-  }, [adminToken, onAdminSessionInvalid]);
+  }, [adminToken, onAdminTokenRefreshed, onAdminSessionInvalid]);
 
   useEffect(() => {
     if (subTab === 'channels') {
@@ -286,26 +293,32 @@ export function ChannelsAndOrdersView({
 
   const handleSaveMetaTokens = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!adminToken || savingMetaTokens) return;
+    if (savingMetaTokens) return;
     setSavingMetaTokens(true);
     setMetaTokenNotice(null);
     try {
-      const res = await fetch('/api/admin/vault/meta-channels', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
+      const res = await adminFetch(
+        '/api/admin/vault/meta-channels',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            metaVerifyToken: metaVerifyInput.trim() || undefined,
+            whatsappAccessToken: waAccessTokenInput.trim() || undefined,
+            whatsappPhoneNumberId: waPhoneIdInput.trim() || undefined,
+            facebookPageAccessToken: fbPageTokenInput.trim() || undefined,
+            facebookPageId: fbPageIdInput.trim() || undefined,
+          }),
         },
-        body: JSON.stringify({
-          metaVerifyToken: metaVerifyInput.trim() || undefined,
-          whatsappAccessToken: waAccessTokenInput.trim() || undefined,
-          whatsappPhoneNumberId: waPhoneIdInput.trim() || undefined,
-          facebookPageAccessToken: fbPageTokenInput.trim() || undefined,
-          facebookPageId: fbPageIdInput.trim() || undefined,
-        }),
-      });
+        {
+          adminToken,
+          onTokenRefreshed: onAdminTokenRefreshed,
+          onSessionInvalid: onAdminSessionInvalid,
+        },
+      );
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as PublicMetaChannelsView & { error?: string };
@@ -330,24 +343,30 @@ export function ChannelsAndOrdersView({
   };
 
   const handleRunChannelTests = async () => {
-    if (!adminToken || testingChannels) return;
+    if (testingChannels) return;
     setTestingChannels(true);
     setChannelTestErr(null);
     try {
-      const res = await fetch('/api/admin/channels/test', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
+      const res = await adminFetch(
+        '/api/admin/channels/test',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            whatsappNumber,
+            facebookPageUrl,
+            messengerHandle,
+          }),
         },
-        body: JSON.stringify({
-          whatsappNumber,
-          facebookPageUrl,
-          messengerHandle,
-        }),
-      });
+        {
+          adminToken,
+          onTokenRefreshed: onAdminTokenRefreshed,
+          onSessionInvalid: onAdminSessionInvalid,
+        },
+      );
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as ChannelConnectionCheckResult & { error?: string };
@@ -363,24 +382,30 @@ export function ChannelsAndOrdersView({
 
   const handleSendTestWhatsapp = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!adminToken || sendingTestWa) return;
+    if (sendingTestWa) return;
     setSendingTestWa(true);
     setTestWaOutcome(null);
     try {
-      const res = await fetch('/api/admin/channels/send-test-whatsapp', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
+      const res = await adminFetch(
+        '/api/admin/channels/send-test-whatsapp',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            toPhone: testWaRecipient.trim() || whatsappNumber.trim(),
+            messageText: testWaMsg.trim(),
+            storeName: storeProfile.storeName,
+          }),
         },
-        body: JSON.stringify({
-          toPhone: testWaRecipient.trim() || whatsappNumber.trim(),
-          messageText: testWaMsg.trim(),
-          storeName: storeProfile.storeName,
-        }),
-      });
+        {
+          adminToken,
+          onTokenRefreshed: onAdminTokenRefreshed,
+          onSessionInvalid: onAdminSessionInvalid,
+        },
+      );
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = (await res.json()) as {
@@ -406,37 +431,43 @@ export function ChannelsAndOrdersView({
   };
 
   const runSimulateWebhook = async () => {
-    if (!adminToken || !simMessage.trim() || simRunning) return;
+    if (!simMessage.trim() || simRunning) return;
     setSimRunning(true);
     setChannelTestErr(null);
     setReplyKeyRequired(null);
     try {
-      const res = await fetch('/api/admin/channels/simulate-webhook', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
+      const res = await adminFetch(
+        '/api/admin/channels/simulate-webhook',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            channel: simChannel,
+            customerName: 'أحمد (تجربة)',
+            customerMessage: simMessage.trim(),
+            storeName: storeProfile.storeName,
+            currency: storeProfile.currency,
+            provider,
+            tone: replyTone,
+            catalog: products.map((p) => ({
+              id: p.id,
+              name: p.name,
+              category: p.category,
+              price: p.price,
+              stock: p.stock,
+              description: p.description,
+            })),
+          }),
         },
-        body: JSON.stringify({
-          channel: simChannel,
-          customerName: 'أحمد (تجربة)',
-          customerMessage: simMessage.trim(),
-          storeName: storeProfile.storeName,
-          currency: storeProfile.currency,
-          provider,
-          tone: replyTone,
-          catalog: products.map((p) => ({
-            id: p.id,
-            name: p.name,
-            category: p.category,
-            price: p.price,
-            stock: p.stock,
-            description: p.description,
-          })),
-        }),
-      });
+        {
+          adminToken,
+          onTokenRefreshed: onAdminTokenRefreshed,
+          onSessionInvalid: onAdminSessionInvalid,
+        },
+      );
       if (res.status === 401) {
-        onAdminSessionInvalid?.();
         return;
       }
       const data = await safeParseJsonResponse<{
@@ -476,30 +507,37 @@ export function ChannelsAndOrdersView({
     setReplyError(null);
     setReplyKeyRequired(null);
     try {
-      const res = await fetch('/api/store/customer-reply', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken || ''}`,
+      const res = await adminFetch(
+        '/api/store/customer-reply',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            customerMessage: customerMessage.trim(),
+            channel,
+            customerName: customerName.trim() || 'عميلنا العزيز',
+            storeName: storeProfile.storeName,
+            currency: storeProfile.currency,
+            provider,
+            tone: replyTone,
+            catalog: products.map((p) => ({
+              id: p.id,
+              name: p.name,
+              category: p.category,
+              price: p.price,
+              stock: p.stock,
+              description: p.description,
+            })),
+          }),
         },
-        body: JSON.stringify({
-          customerMessage: customerMessage.trim(),
-          channel,
-          customerName: customerName.trim() || 'عميلنا العزيز',
-          storeName: storeProfile.storeName,
-          currency: storeProfile.currency,
-          provider,
-          tone: replyTone,
-          catalog: products.map((p) => ({
-            id: p.id,
-            name: p.name,
-            category: p.category,
-            price: p.price,
-            stock: p.stock,
-            description: p.description,
-          })),
-        }),
-      });
+        {
+          adminToken,
+          onTokenRefreshed: onAdminTokenRefreshed,
+          onSessionInvalid: onAdminSessionInvalid,
+        },
+      );
       const data = await safeParseJsonResponse<{ reply?: string }>(res, 'تعذر صياغة الرد.');
       if (!data.reply) {
         throw new Error('تعذر صياغة الرد.');
@@ -765,11 +803,13 @@ export function ChannelsAndOrdersView({
 
             {replyKeyRequired && (
               <QuickAiKeyPromptCard
-                isAdmin={Boolean(adminToken)}
+                isAdmin={true}
                 adminToken={adminToken}
                 errorText={replyKeyRequired}
                 onDismiss={() => setReplyKeyRequired(null)}
                 onVaultChanged={onVaultChanged}
+                onAdminTokenRefreshed={onAdminTokenRefreshed}
+                onAdminSessionInvalid={onAdminSessionInvalid}
                 onKeyReady={async () => {
                   setReplyKeyRequired(null);
                   if (customerMessage.trim()) await runGenerateReply();
@@ -1546,6 +1586,7 @@ export function ChannelsAndOrdersView({
           adminToken={adminToken}
           firebaseMetrics={firebaseMetrics}
           onVaultChanged={onVaultChanged}
+          onAdminTokenRefreshed={onAdminTokenRefreshed}
           onAdminSessionInvalid={onAdminSessionInvalid}
           googleUser={googleUser}
           onConnectGoogleDrive={onConnectGoogleDrive}

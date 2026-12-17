@@ -126,8 +126,11 @@ interface CatalogSummaryItem {
 
 const ALLOWED_VOICES = new Set(['Kore', 'Puck', 'Zephyr', 'Fenrir', 'Charon']);
 const ADMIN_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+const ADMIN_SESSION_COOKIE = 'eissa_admin_session';
+const WORKER_ADMIN_CACHE_KEY = 'https://internal-state.eissa-aly-store.local/admin-session-v1';
 
 let claimedAdminCredential: { format?: 'pbkdf2'; saltHex: string; hashHex: string } | null = null;
+let runtimeWorkerSessionSecret: string | null = null;
 let vaultSecrets: VaultSecretsPayload = {
   aiKeys: [],
   databases: [],
@@ -143,30 +146,97 @@ const ephemeralKeyTelemetry = new Map<
 >();
 
 function serializeClaimedAdmin(): string | undefined {
-  if (!claimedAdminCredential) return undefined;
+  if (!claimedAdminCredential && !runtimeWorkerSessionSecret) return undefined;
   return JSON.stringify({
-    format: 'pbkdf2',
-    saltHex: claimedAdminCredential.saltHex,
-    hashHex: claimedAdminCredential.hashHex,
+    ...(claimedAdminCredential
+      ? {
+          format: 'pbkdf2',
+          saltHex: claimedAdminCredential.saltHex,
+          hashHex: claimedAdminCredential.hashHex,
+        }
+      : {}),
+    ...(runtimeWorkerSessionSecret ? { sessionSecretHex: runtimeWorkerSessionSecret } : {}),
   });
 }
 
 function restoreClaimedAdminFromJson(raw?: string) {
-  if (!raw || claimedAdminCredential) return;
+  if (!raw) return;
   try {
     const parsed = JSON.parse(raw) as {
       format?: 'pbkdf2' | 'scrypt';
       salt?: string;
       saltHex?: string;
       hashHex?: string;
+      sessionSecretHex?: string;
     };
-    const saltHex = (parsed.saltHex || parsed.salt || '').trim();
-    const hashHex = (parsed.hashHex || '').trim();
-    if (saltHex && hashHex && parsed.format !== 'scrypt' && hashHex.length === 64) {
-      claimedAdminCredential = { format: 'pbkdf2', saltHex, hashHex };
+    if (
+      typeof parsed.sessionSecretHex === 'string' &&
+      parsed.sessionSecretHex.trim().length >= 32 &&
+      !runtimeWorkerSessionSecret
+    ) {
+      runtimeWorkerSessionSecret = parsed.sessionSecretHex.trim();
+    }
+    if (!claimedAdminCredential) {
+      const saltHex = (parsed.saltHex || parsed.salt || '').trim();
+      const hashHex = (parsed.hashHex || '').trim();
+      if (saltHex && hashHex && parsed.format !== 'scrypt' && hashHex.length === 64) {
+        claimedAdminCredential = { format: 'pbkdf2', saltHex, hashHex };
+      }
     }
   } catch {
     // ignore malformed credential json
+  }
+}
+
+function getEdgeCache(): Cache | null {
+  try {
+    const c = (globalThis as { caches?: { default?: Cache } }).caches;
+    return c && c.default ? c.default : null;
+  } catch {
+    return null;
+  }
+}
+
+async function saveAdminStateToEdgeCache(): Promise<void> {
+  const cache = getEdgeCache();
+  if (!cache) return;
+  try {
+    const body = JSON.stringify({
+      claimedAdminJson: serializeClaimedAdmin() || null,
+      sessionSecretHex: runtimeWorkerSessionSecret || null,
+    });
+    await cache.put(
+      WORKER_ADMIN_CACHE_KEY,
+      new Response(body, {
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'public, max-age=86400',
+        },
+      }),
+    );
+  } catch {
+    // Ignore edge cache failures
+  }
+}
+
+async function hydrateAdminStateFromEdgeCache(): Promise<void> {
+  const cache = getEdgeCache();
+  if (!cache) return;
+  try {
+    const hit = await cache.match(WORKER_ADMIN_CACHE_KEY);
+    if (!hit) return;
+    const data = (await hit.json()) as {
+      claimedAdminJson?: string | null;
+      sessionSecretHex?: string | null;
+    };
+    if (data.sessionSecretHex && data.sessionSecretHex.length >= 32 && !runtimeWorkerSessionSecret) {
+      runtimeWorkerSessionSecret = data.sessionSecretHex;
+    }
+    if (data.claimedAdminJson) {
+      restoreClaimedAdminFromJson(data.claimedAdminJson);
+    }
+  } catch {
+    // Ignore edge cache read failures
   }
 }
 
@@ -174,10 +244,19 @@ function getWorkerSessionMaterial(env: Env): string {
   const explicit = (env.SESSION_SECRET || '').trim();
   if (explicit) return explicit;
   const adminPass = (env.ADMIN_PASSWORD || '').trim();
+  if (adminPass) return `admin:${adminPass}`;
   const vaultMaster = (env.VAULT_MASTER_KEY || '').trim();
+  if (vaultMaster) return `vault:${vaultMaster}`;
   const supaKey = (env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
-  const claimedHash = claimedAdminCredential?.hashHex || '';
-  return adminPass || vaultMaster || supaKey || claimedHash || 'eissa-aly-worker-session';
+  if (supaKey) return `supa:${supaKey}`;
+  if (runtimeWorkerSessionSecret) return runtimeWorkerSessionSecret;
+  return '';
+}
+
+function ensureRuntimeWorkerSessionSecret(): string {
+  if (runtimeWorkerSessionSecret) return runtimeWorkerSessionSecret;
+  runtimeWorkerSessionSecret = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
+  return runtimeWorkerSessionSecret;
 }
 
 async function decryptWithCandidateSecrets(
@@ -185,16 +264,19 @@ async function decryptWithCandidateSecrets(
   env: Env,
 ): Promise<VaultSecretsPayload | null> {
   const hints = getEnvHints(env);
+  const currentMaterial = getWorkerSessionMaterial(env);
   const candidates = Array.from(
     new Set(
       [
-        getMasterKeyMaterial(hints, getWorkerSessionMaterial(env)),
+        currentMaterial ? getMasterKeyMaterial(hints, currentMaterial) : '',
+        getMasterKeyMaterial(hints, 'eissa-aly-worker-session'),
         (hints.VAULT_MASTER_KEY || '').trim(),
         (hints.SESSION_SECRET || '').trim(),
         (hints.ADMIN_PASSWORD || '').trim(),
         (hints.SUPABASE_SERVICE_ROLE_KEY || '').trim(),
         claimedAdminCredential?.hashHex || '',
-        getWorkerSessionMaterial(env),
+        runtimeWorkerSessionSecret || '',
+        currentMaterial,
       ].filter(Boolean),
     ),
   );
@@ -210,9 +292,11 @@ async function decryptWithCandidateSecrets(
 
 async function persistVaultState(env: Env): Promise<VaultDbSyncStatus> {
   const hints = getEnvHints(env);
-  const master = getMasterKeyMaterial(hints, getWorkerSessionMaterial(env));
+  const material = getWorkerSessionMaterial(env) || ensureRuntimeWorkerSessionSecret();
+  const master = getMasterKeyMaterial(hints, material);
   const encryptedBlob = await encryptVaultPayload(vaultSecrets, master);
   const claimedAdminJson = serializeClaimedAdmin();
+  await saveAdminStateToEdgeCache();
   const dbs = getAllTrackedDatabases(env);
   if (dbs.length > 0) {
     dbSyncStatus = await saveEncryptedVaultToSupabase(dbs, encryptedBlob, claimedAdminJson);
@@ -223,12 +307,14 @@ async function persistVaultState(env: Env): Promise<VaultDbSyncStatus> {
 }
 
 async function ensureVaultHydrated(env: Env, force = false): Promise<void> {
+  if (isAdminSetupRequired(env) || !runtimeWorkerSessionSecret || force) {
+    await hydrateAdminStateFromEdgeCache();
+  }
   if (vaultHydratedOnce && !force) return;
   const dbs = getAllTrackedDatabases(env);
   if (dbs.length === 0) return;
   const remote = await loadEncryptedVaultFromSupabase(dbs);
   if (!remote) return;
-  vaultHydratedOnce = true;
   if (remote.tableMissing) {
     dbSyncStatus = {
       synced: false,
@@ -239,12 +325,16 @@ async function ensureVaultHydrated(env: Env, force = false): Promise<void> {
     return;
   }
   restoreClaimedAdminFromJson(remote.claimedAdminJson);
+  if (claimedAdminCredential || (env.ADMIN_PASSWORD || '').trim()) {
+    vaultHydratedOnce = true;
+  }
   if (remote.encryptedBlob) {
     const dec = await decryptWithCandidateSecrets(remote.encryptedBlob, env);
     if (dec) {
       vaultSecrets = dec;
     }
   }
+  await saveAdminStateToEdgeCache();
   dbSyncStatus = {
     synced: true,
     dbLabel: remote.dbLabel,
@@ -455,14 +545,9 @@ async function verifyAdminPassword(candidate: string, env: Env): Promise<boolean
 
 async function getHmacKey(env: Env): Promise<CryptoKey | null> {
   const rawSecret = (env.SESSION_SECRET || '').trim();
-  const adminPass = (env.ADMIN_PASSWORD || '').trim();
-  const vaultMaster = (env.VAULT_MASTER_KEY || '').trim();
-  const supaKey = (env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
-  const claimedHash = claimedAdminCredential?.hashHex || '';
-  if (!rawSecret && !adminPass && !vaultMaster && !supaKey && !claimedHash) return null;
-  const keyMaterial = await sha256Bytes(
-    rawSecret || `eissa-aly-store-session:${adminPass || vaultMaster || supaKey || claimedHash}`,
-  );
+  const material = getWorkerSessionMaterial(env);
+  if (!rawSecret && !material) return null;
+  const keyMaterial = await sha256Bytes(rawSecret || `eissa-aly-store-session:${material}`);
   return crypto.subtle.importKey(
     'raw',
     keyMaterial,
@@ -486,8 +571,90 @@ async function issueAdminToken(env: Env): Promise<string> {
   return `${payload}.${sig}`;
 }
 
+function parseWorkerCookieValue(cookieHeader: string | null, name: string): string {
+  if (!cookieHeader) return '';
+  for (const part of cookieHeader.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    if (key === name) {
+      try {
+        return decodeURIComponent(part.slice(eq + 1).trim());
+      } catch {
+        return part.slice(eq + 1).trim();
+      }
+    }
+  }
+  return '';
+}
+
+function isHttpsWorkerRequest(request: Request): boolean {
+  const fwdProto = (request.headers.get('x-forwarded-proto') || '').split(',')[0].trim().toLowerCase();
+  if (fwdProto === 'https') return true;
+  try {
+    return new URL(request.url).protocol === 'https:';
+  } catch {
+    return true;
+  }
+}
+
+function buildWorkerAdminCookieHeader(token: string, request: Request, clear = false): string {
+  const https = isHttpsWorkerRequest(request);
+  const parts = clear
+    ? [
+        `${ADMIN_SESSION_COOKIE}=`,
+        'HttpOnly',
+        'Path=/',
+        'Max-Age=0',
+        'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+      ]
+    : [
+        `${ADMIN_SESSION_COOKIE}=${encodeURIComponent(token)}`,
+        'HttpOnly',
+        'Path=/',
+        `Max-Age=${Math.floor(ADMIN_TOKEN_TTL_MS / 1000)}`,
+      ];
+  if (https) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  return parts.join('; ');
+}
+
+function isWorkerOriginHeaderValid(request: Request): boolean {
+  const origin = request.headers.get('origin');
+  if (!origin) return true;
+  let expectedHost = (request.headers.get('x-forwarded-host') || request.headers.get('host') || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (!expectedHost) {
+    try {
+      expectedHost = new URL(request.url).host.toLowerCase();
+    } catch {
+      return true;
+    }
+  }
+  try {
+    const parsedOrigin = new URL(origin);
+    return parsedOrigin.host.toLowerCase() === expectedHost;
+  } catch {
+    return false;
+  }
+}
+
 async function verifyAdminToken(token: string, env: Env): Promise<boolean> {
-  if (!token || isAdminSetupRequired(env)) return false;
+  if (!token) return false;
+  const hasEnvSecret = Boolean(
+    (env.SESSION_SECRET || '').trim() ||
+      (env.ADMIN_PASSWORD || '').trim() ||
+      (env.VAULT_MASTER_KEY || '').trim() ||
+      (env.SUPABASE_SERVICE_ROLE_KEY || '').trim(),
+  );
+  if (isAdminSetupRequired(env) && !hasEnvSecret && !runtimeWorkerSessionSecret) {
+    return false;
+  }
   const parts = token.split('.');
   if (parts.length !== 2) return false;
   const [payload, sig] = parts;
@@ -511,12 +678,48 @@ async function verifyAdminToken(token: string, env: Env): Promise<boolean> {
   }
 }
 
-async function requireAdmin(request: Request, env: Env): Promise<Response | null> {
+async function extractAdminAuthFromWorkerRequest(
+  request: Request,
+  env: Env,
+): Promise<{ token: string; bearerValid: boolean; cookieValid: boolean }> {
   const authHeader = request.headers.get('authorization') || '';
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  const ok = await verifyAdminToken(token, env);
-  if (!ok) {
-    return json({ error: 'يرجى تسجيل دخول الأدمن أولاً.' }, 401);
+  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const cookieToken = parseWorkerCookieValue(request.headers.get('cookie'), ADMIN_SESSION_COOKIE);
+  const bearerValid = Boolean(bearerToken && (await verifyAdminToken(bearerToken, env)));
+  const cookieValid = Boolean(cookieToken && (await verifyAdminToken(cookieToken, env)));
+  return {
+    token: bearerValid ? bearerToken : cookieValid ? cookieToken : '',
+    bearerValid,
+    cookieValid,
+  };
+}
+
+async function requireAdmin(request: Request, env: Env): Promise<Response | null> {
+  let authState = await extractAdminAuthFromWorkerRequest(request, env);
+  if (!authState.bearerValid && !authState.cookieValid) {
+    if (isAdminSetupRequired(env) || !runtimeWorkerSessionSecret) {
+      await ensureVaultHydrated(env, true).catch(() => {});
+      authState = await extractAdminAuthFromWorkerRequest(request, env);
+    }
+  }
+  if (!authState.bearerValid && !authState.cookieValid) {
+    return json({ error: 'يرجى تسجيل دخول الأدمن أولاً.' }, 401, { 'Cache-Control': 'no-store' });
+  }
+  const method = request.method.toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+    if (!isWorkerOriginHeaderValid(request)) {
+      return json({ error: 'طلب غير مصرح به (تحقق المصدر غير مطابق).' }, 403, {
+        'Cache-Control': 'no-store',
+      });
+    }
+    if (!authState.bearerValid && authState.cookieValid) {
+      const xrw = (request.headers.get('x-requested-with') || '').trim().toLowerCase();
+      if (xrw !== 'xmlhttprequest') {
+        return json({ error: 'مطلوب ترويسة التحقق الأمنية للطلب.' }, 403, {
+          'Cache-Control': 'no-store',
+        });
+      }
+    }
   }
   return null;
 }
@@ -1059,14 +1262,18 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
   }
 
   if (pathname === '/api/admin/status' && method === 'GET') {
-    const authHeader = request.headers.get('authorization') || '';
-    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (isAdminSetupRequired(env)) {
+      await ensureVaultHydrated(env, true).catch(() => {});
+    }
+    const authState = await extractAdminAuthFromWorkerRequest(request, env);
+    const authenticated = authState.bearerValid || authState.cookieValid;
     const envPass = (env.ADMIN_PASSWORD || '').trim();
     return json(
       {
         setupRequired: isAdminSetupRequired(env),
         envConfigured: Boolean(envPass),
-        authenticated: await verifyAdminToken(token, env),
+        authenticated,
+        ...(authenticated ? { token: authState.token } : {}),
       },
       200,
       { 'Cache-Control': 'no-store' },
@@ -1074,6 +1281,14 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
   }
 
   if (pathname === '/api/admin/claim' && method === 'POST') {
+    if (!isWorkerOriginHeaderValid(request)) {
+      return json({ error: 'طلب غير مصرح به (تحقق المصدر غير مطابق).' }, 403, {
+        'Cache-Control': 'no-store',
+      });
+    }
+    if (isAdminSetupRequired(env)) {
+      await ensureVaultHydrated(env, true).catch(() => {});
+    }
     if (!isAdminSetupRequired(env)) {
       return json(
         { error: 'تم تعيين كلمة مرور الأدمن مسبقاً. يرجى تسجيل الدخول.' },
@@ -1090,15 +1305,28 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
         { 'Cache-Control': 'no-store' },
       );
     }
+    ensureRuntimeWorkerSessionSecret();
     const saltBytes = crypto.getRandomValues(new Uint8Array(16));
     const saltHex = bytesToHex(saltBytes);
     const hashHex = await pbkdf2HashHex(password, saltHex);
     claimedAdminCredential = { format: 'pbkdf2', saltHex, hashHex };
     await persistVaultState(env).catch(() => {});
-    return json({ token: await issueAdminToken(env) }, 200, { 'Cache-Control': 'no-store' });
+    const token = await issueAdminToken(env);
+    return json({ token, authenticated: true }, 200, {
+      'Cache-Control': 'no-store',
+      'Set-Cookie': buildWorkerAdminCookieHeader(token, request, false),
+    });
   }
 
   if (pathname === '/api/admin/login' && method === 'POST') {
+    if (!isWorkerOriginHeaderValid(request)) {
+      return json({ error: 'طلب غير مصرح به (تحقق المصدر غير مطابق).' }, 403, {
+        'Cache-Control': 'no-store',
+      });
+    }
+    if (isAdminSetupRequired(env)) {
+      await ensureVaultHydrated(env, true).catch(() => {});
+    }
     if (isAdminSetupRequired(env)) {
       return json(
         {
@@ -1117,7 +1345,36 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     if (!ok) {
       return json({ error: 'كلمة مرور الأدمن غير صحيحة.' }, 401, { 'Cache-Control': 'no-store' });
     }
-    return json({ token: await issueAdminToken(env) }, 200, { 'Cache-Control': 'no-store' });
+    if (!getWorkerSessionMaterial(env)) {
+      ensureRuntimeWorkerSessionSecret();
+      await persistVaultState(env).catch(() => {});
+    }
+    const token = await issueAdminToken(env);
+    return json({ token, authenticated: true }, 200, {
+      'Cache-Control': 'no-store',
+      'Set-Cookie': buildWorkerAdminCookieHeader(token, request, false),
+    });
+  }
+
+  if (pathname === '/api/admin/logout' && method === 'POST') {
+    if (!isWorkerOriginHeaderValid(request)) {
+      return json({ error: 'طلب غير مصرح به.' }, 403, { 'Cache-Control': 'no-store' });
+    }
+    const cookieToken = parseWorkerCookieValue(request.headers.get('cookie'), ADMIN_SESSION_COOKIE);
+    const authHeader = request.headers.get('authorization') || '';
+    const hasBearer = authHeader.startsWith('Bearer ') && authHeader.slice(7).trim().length > 0;
+    if (cookieToken && !hasBearer) {
+      const xrw = (request.headers.get('x-requested-with') || '').trim().toLowerCase();
+      if (xrw !== 'xmlhttprequest') {
+        return json({ error: 'مطلوب ترويسة التحقق الأمنية للطلب.' }, 403, {
+          'Cache-Control': 'no-store',
+        });
+      }
+    }
+    return json({ ok: true }, 200, {
+      'Cache-Control': 'no-store',
+      'Set-Cookie': buildWorkerAdminCookieHeader('', request, true),
+    });
   }
 
   // ===== Admin Encrypted Vault & Multi-AI / Multi-Supabase Routes =====
@@ -1161,7 +1418,10 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     const unauthorized = await requireAdmin(request, env);
     if (unauthorized) return unauthorized;
     try {
-      const master = getMasterKeyMaterial(hints, getWorkerSessionMaterial(env));
+      const master = getMasterKeyMaterial(
+        hints,
+        getWorkerSessionMaterial(env) || ensureRuntimeWorkerSessionSecret(),
+      );
       const encryptedBlob = await encryptVaultPayload(vaultSecrets, master);
       return json({ encryptedBlob });
     } catch (err) {
@@ -1238,7 +1498,10 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     if (unauthorized) return unauthorized;
     try {
       const bundle = buildVaultFullExportBundle(vaultSecrets, hints);
-      const master = getMasterKeyMaterial(hints, getWorkerSessionMaterial(env));
+      const master = getMasterKeyMaterial(
+        hints,
+        getWorkerSessionMaterial(env) || ensureRuntimeWorkerSessionSecret(),
+      );
       const encryptedBlob = await encryptVaultPayload(vaultSecrets, master);
       return new Response(JSON.stringify({ ...bundle, encryptedBlob }), {
         status: 200,

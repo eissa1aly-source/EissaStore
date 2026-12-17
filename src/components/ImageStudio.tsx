@@ -21,6 +21,7 @@ import {
   getLocalImageBlob,
   deleteLocalImageBlob,
 } from '../lib/localMediaStore';
+import { adminFetch } from '../lib/adminSession';
 
 interface StudioImageItem extends ImageRecordItem {
   imageDataUrl: string | null;
@@ -30,6 +31,8 @@ interface ImageStudioProps {
   adminToken: string | null;
   user: User | null;
   authReady: boolean;
+  onAdminTokenRefreshed?: (token: string) => void;
+  onAdminSessionInvalid?: () => void;
 }
 
 const SAMPLE_PROMPTS = [
@@ -48,7 +51,13 @@ const STYLES = [
 
 const RATIOS: Array<'1:1' | '16:9' | '9:16' | '4:3'> = ['1:1', '16:9', '9:16', '4:3'];
 
-export function ImageStudio({ adminToken, user, authReady }: ImageStudioProps) {
+export function ImageStudio({
+  adminToken,
+  user,
+  authReady,
+  onAdminTokenRefreshed,
+  onAdminSessionInvalid,
+}: ImageStudioProps) {
   const [prompt, setPrompt] = useState('');
   const [style, setStyle] = useState(STYLES[0].id);
   const [aspectRatio, setAspectRatio] = useState<'1:1' | '16:9' | '9:16' | '4:3'>('1:1');
@@ -91,19 +100,26 @@ export function ImageStudio({ adminToken, user, authReady }: ImageStudioProps) {
     setNoticeMsg(null);
 
     try {
-      const res = await fetch('/api/image', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken || ''}`,
+      const res = await adminFetch(
+        '/api/image',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            prompt: trimmed,
+            aspectRatio,
+            style,
+            engine,
+          }),
         },
-        body: JSON.stringify({
-          prompt: trimmed,
-          aspectRatio,
-          style,
-          engine,
-        }),
-      });
+        {
+          adminToken,
+          onTokenRefreshed: onAdminTokenRefreshed,
+          onSessionInvalid: onAdminSessionInvalid,
+        },
+      );
 
       const data = (await res.json()) as {
         imageDataUrl?: string;

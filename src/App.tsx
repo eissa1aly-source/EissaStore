@@ -58,6 +58,7 @@ import {
   type InvoicePrefillOrder,
 } from './components/AdminCommerceStudio';
 import { SCHEMA_LIMITS } from './lib/firebase';
+import { adminFetch, recoverAdminSession } from './lib/adminSession';
 
 type ActiveTab =
   | 'store'
@@ -215,9 +216,11 @@ export default function App() {
     await refreshProviderStatus();
     if (!adminToken || !user) return;
     try {
-      const res = await fetch('/api/admin/vault/export-encrypted', {
-        headers: { Authorization: `Bearer ${adminToken}` },
-      });
+      const res = await adminFetch(
+        '/api/admin/vault/export-encrypted',
+        { method: 'GET' },
+        { adminToken, onTokenRefreshed: setAdminToken },
+      );
       const data = (await res.json()) as { encryptedBlob?: string };
       if (res.ok && data.encryptedBlob) {
         await saveEncryptedAdminVault(user.uid, data.encryptedBlob);
@@ -255,19 +258,36 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    recoverAdminSession()
+      .then((snap) => {
+        if (cancelled) return;
+        setAdminSetupRequired(snap.setupRequired);
+        if (snap.authenticated && snap.token) {
+          setAdminToken(snap.token);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
     if (!adminToken || !user) return;
     let cancelled = false;
     fetchEncryptedAdminVault(user.uid)
       .then(async (blob) => {
         if (!blob || cancelled) return;
-        await fetch('/api/admin/vault/import-encrypted', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${adminToken}`,
+        await adminFetch(
+          '/api/admin/vault/import-encrypted',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ encryptedBlob: blob }),
           },
-          body: JSON.stringify({ encryptedBlob: blob }),
-        });
+          { adminToken, onTokenRefreshed: setAdminToken },
+        );
         if (!cancelled) {
           await refreshProviderStatus();
           await hydrateSupabaseCatalog();
@@ -383,17 +403,18 @@ export default function App() {
     setAdminPasswordInput('');
     setShowAdminPassword(false);
     setAdminAuthError(null);
-    setAdminModalOpen(true);
     try {
-      const res = await fetch('/api/admin/status', {
-        cache: 'no-store',
-        headers: adminToken ? { Authorization: `Bearer ${adminToken}` } : {},
-      });
-      const data = (await res.json()) as { setupRequired?: boolean };
-      setAdminSetupRequired(Boolean(data.setupRequired));
+      const snap = await recoverAdminSession(adminToken);
+      setAdminSetupRequired(snap.setupRequired);
+      if (snap.authenticated && snap.token) {
+        setAdminToken(snap.token);
+        setAdminModalOpen(false);
+        return;
+      }
     } catch {
       setAdminSetupRequired(false);
     }
+    setAdminModalOpen(true);
   };
 
   const handleAdminSubmit = async (e: React.FormEvent) => {
@@ -406,7 +427,11 @@ export default function App() {
       let res = await fetch(endpoint, {
         method: 'POST',
         cache: 'no-store',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
         body: JSON.stringify({ password: adminPasswordInput }),
       });
 
@@ -415,7 +440,11 @@ export default function App() {
         res = await fetch('/api/admin/login', {
           method: 'POST',
           cache: 'no-store',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
           body: JSON.stringify({ password: adminPasswordInput }),
         });
       }
@@ -440,27 +469,43 @@ export default function App() {
     }
   };
 
-  const handleAdminLogout = () => {
+  const handleAdminLogout = async () => {
+    try {
+      await fetch('/api/admin/logout', {
+        method: 'POST',
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: {
+          'X-Requested-With': 'XMLHttpRequest',
+          ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+        },
+      });
+    } catch {
+      // Ignore logout network error
+    }
     setAdminToken(null);
     setActiveTab('store');
   };
 
   const handleAdminSessionInvalid = useCallback(async () => {
+    try {
+      const snap = await recoverAdminSession(adminToken);
+      setAdminSetupRequired(snap.setupRequired);
+      if (snap.authenticated && snap.token) {
+        setAdminToken(snap.token);
+        return;
+      }
+    } catch {
+      setAdminSetupRequired(false);
+    }
     setAdminToken(null);
     setAdminPasswordInput('');
     setShowAdminPassword(false);
     setAdminAuthError(
-      'انتهت جلسة الأدمن أو أُعيد تشغيل الخادم. أعد إدخال كلمة المرور للمتابعة.',
+      'انتهت صلاحية الجلسة أو أُعيد تشغيل الخادم. أدخل كلمة مرور الأدمن للمتابعة.',
     );
     setAdminModalOpen(true);
-    try {
-      const res = await fetch('/api/admin/status', { cache: 'no-store' });
-      const data = (await res.json()) as { setupRequired?: boolean };
-      setAdminSetupRequired(Boolean(data.setupRequired));
-    } catch {
-      setAdminSetupRequired(false);
-    }
-  }, []);
+  }, [adminToken]);
 
   const handleSaveProduct = async (
     draft: Omit<ProductItem, 'createdAtMs' | 'updatedAtMs'>,
@@ -537,14 +582,15 @@ export default function App() {
 
     if (adminToken) {
       try {
-        const res = await fetch('/api/admin/store/sync-product', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${adminToken}`,
+        const res = await adminFetch(
+          '/api/admin/store/sync-product',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(cloudPayload),
           },
-          body: JSON.stringify(cloudPayload),
-        });
+          { adminToken, onTokenRefreshed: setAdminToken, onSessionInvalid: handleAdminSessionInvalid },
+        );
         const syncRes = (await res.json()) as {
           failoverUsed?: boolean;
           targetDbId?: string | null;
@@ -571,10 +617,11 @@ export default function App() {
       await deleteCloudProduct(productId);
     }
     if (adminToken) {
-      fetch(`/api/admin/store/sync-product/${encodeURIComponent(productId)}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${adminToken}` },
-      }).catch(() => {});
+      adminFetch(
+        `/api/admin/store/sync-product/${encodeURIComponent(productId)}`,
+        { method: 'DELETE' },
+        { adminToken, onTokenRefreshed: setAdminToken, onSessionInvalid: handleAdminSessionInvalid },
+      ).catch(() => {});
     }
   };
 
@@ -703,14 +750,15 @@ export default function App() {
       await saveCloudInquiry({ ...item, ownerId: user.uid });
     }
     if (adminToken) {
-      fetch('/api/admin/store/sync-inquiry', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
+      adminFetch(
+        '/api/admin/store/sync-inquiry',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...item, ownerId: user?.uid || 'guest' }),
         },
-        body: JSON.stringify({ ...item, ownerId: user?.uid || 'guest' }),
-      }).catch(() => {});
+        { adminToken, onTokenRefreshed: setAdminToken, onSessionInvalid: handleAdminSessionInvalid },
+      ).catch(() => {});
     }
   };
 
@@ -1047,6 +1095,8 @@ export default function App() {
               onOpenAssistant={() => setActiveTab('assistant')}
               onOpenMediaMatcher={isAdmin ? () => setActiveTab('mediaMatcher') : undefined}
               onVaultChanged={syncEncryptedVaultBackup}
+              onAdminTokenRefreshed={setAdminToken}
+              onAdminSessionInvalid={handleAdminSessionInvalid}
             />
           )}
 
@@ -1057,6 +1107,8 @@ export default function App() {
               onPublishProducts={handlePublishExtractedProducts}
               onOpenStorefront={() => setActiveTab('store')}
               onVaultChanged={syncEncryptedVaultBackup}
+              onAdminTokenRefreshed={setAdminToken}
+              onAdminSessionInvalid={handleAdminSessionInvalid}
             />
           )}
 
@@ -1089,6 +1141,8 @@ export default function App() {
               }
               onOpenAdminLogin={openAdminAuthModal}
               onVaultChanged={syncEncryptedVaultBackup}
+              onAdminTokenRefreshed={setAdminToken}
+              onAdminSessionInvalid={handleAdminSessionInvalid}
             />
           )}
 
@@ -1115,6 +1169,7 @@ export default function App() {
               whatsappWebhookConfigured={providerStatus.whatsappWebhookConfigured}
               firebaseMetrics={firebaseMetrics}
               onVaultChanged={syncEncryptedVaultBackup}
+              onAdminTokenRefreshed={setAdminToken}
               onAdminSessionInvalid={handleAdminSessionInvalid}
               onIssueInvoiceFromOrder={(order) => {
                 setInvoicePrefillOrder({
@@ -1147,7 +1202,13 @@ export default function App() {
           )}
 
           {isAdmin && activeTab === 'images' && (
-            <ImageStudio adminToken={adminToken} user={user} authReady={authReady} />
+            <ImageStudio
+              adminToken={adminToken}
+              user={user}
+              authReady={authReady}
+              onAdminTokenRefreshed={setAdminToken}
+              onAdminSessionInvalid={handleAdminSessionInvalid}
+            />
           )}
 
           {isAdmin && activeTab === 'vault' && (
@@ -1172,6 +1233,7 @@ export default function App() {
                 inquiries={inquiries}
                 storeProfile={storeProfile}
                 onOpenFreeCloudTab={() => setActiveTab('storage')}
+                onAdminTokenRefreshed={setAdminToken}
                 onAdminSessionInvalid={handleAdminSessionInvalid}
               />
             </div>
