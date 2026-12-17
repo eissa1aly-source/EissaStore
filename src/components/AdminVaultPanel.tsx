@@ -199,6 +199,44 @@ interface VaultStateResponse {
   error?: string;
 }
 
+export type FreeModelStatus = 'working' | 'rate_limited' | 'failed' | 'untested' | 'no_key';
+
+export interface FreeModelProbeItem {
+  id: string;
+  providerId: string;
+  providerLabel: string;
+  providerType: VaultAiProvider;
+  title: string;
+  kind: 'chat' | 'vision' | 'audio';
+  freeTierNote: string;
+  status: FreeModelStatus;
+  latencyMs?: number;
+  error?: string;
+  isActiveOnKey: boolean;
+  discoveredFromLiveApi?: boolean;
+}
+
+export interface FreeProviderSummaryItem {
+  providerId: string;
+  providerLabel: string;
+  providerType: VaultAiProvider;
+  baseUrl?: string;
+  hasKey: boolean;
+  activeKeyId?: string;
+  activeKeyLabel?: string;
+  activeModel?: string;
+  liveListedCount?: number;
+  models: FreeModelProbeItem[];
+}
+
+export interface FreeModelsCatalogResponse {
+  probedAt: string;
+  configuredKeyCount: number;
+  providers: FreeProviderSummaryItem[];
+  vaultState?: VaultStateResponse;
+  error?: string;
+}
+
 interface AdminVaultPanelProps {
   adminToken: string | null;
   firebaseMetrics: {
@@ -207,7 +245,7 @@ interface AdminVaultPanelProps {
     recordCount: number;
   };
   onVaultChanged: () => Promise<void> | void;
-  initialSectionTab?: 'variables' | 'reveal' | 'ai' | 'databases' | 'diagnose' | 'backup';
+  initialSectionTab?: 'variables' | 'reveal' | 'ai' | 'models' | 'databases' | 'diagnose' | 'backup';
   googleUser?: User | null;
   onConnectGoogleDrive?: () => Promise<string | null>;
   products?: ProductItem[];
@@ -478,8 +516,16 @@ export function AdminVaultPanel({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [sectionTab, setSectionTab] = useState<
-    'variables' | 'reveal' | 'ai' | 'databases' | 'diagnose' | 'backup'
+    'variables' | 'reveal' | 'ai' | 'models' | 'databases' | 'diagnose' | 'backup'
   >(initialSectionTab);
+
+  // Free AI Models Explorer & Live Prober State
+  const [freeModelsReport, setFreeModelsReport] = useState<FreeModelsCatalogResponse | null>(null);
+  const [freeModelsLoading, setFreeModelsLoading] = useState(false);
+  const [probingProviderId, setProbingProviderId] = useState<string | null>(null);
+  const [overrideSystemKey, setOverrideSystemKey] = useState<string | null>(null);
+  const [overrideSystemVal, setOverrideSystemVal] = useState('');
+  const [showOverrideSystemVal, setShowOverrideSystemVal] = useState(false);
 
   // Reveal Secrets Page State (Admin Only)
   const [revealData, setRevealData] = useState<AdminRevealPayload | null>(null);
@@ -846,6 +892,227 @@ export function AdminVaultPanel({
     }
   };
 
+  const fetchFreeModels = useCallback(async () => {
+    if (!adminToken) return;
+    setFreeModelsLoading(true);
+    try {
+      const res = await fetch('/api/admin/vault/free-models', {
+        cache: 'no-store',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
+      const data = (await res.json()) as FreeModelsCatalogResponse;
+      if (!res.ok) throw new Error(data.error || 'تعذر تحميل قائمة النماذج المجانية.');
+      setFreeModelsReport(data);
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'تعذر تحميل قائمة النماذج المجانية.',
+      });
+    } finally {
+      setFreeModelsLoading(false);
+    }
+  }, [adminToken, onAdminSessionInvalid]);
+
+  const handleProbeFreeModels = async (providerId?: string) => {
+    if (!adminToken || probingProviderId) return;
+    setProbingProviderId(providerId || '__ALL__');
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/admin/vault/free-models/probe', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: authHeaders(),
+        body: JSON.stringify(providerId ? { providerId } : {}),
+      });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
+      const data = (await res.json()) as FreeModelsCatalogResponse;
+      if (!res.ok) throw new Error(data.error || 'تعذر فحص النماذج المجانية.');
+      setFreeModelsReport(data);
+      if (data.vaultState) applyState(data.vaultState);
+      await onVaultChanged();
+
+      const workingCount = data.providers
+        .flatMap((p) => p.models)
+        .filter((m) => m.status === 'working').length;
+      setFeedback({
+        type: workingCount > 0 ? 'ok' : 'err',
+        text:
+          workingCount > 0
+            ? `اكتمل الفحص المباشر: تم التأكد من عمل ${workingCount} نموذج مجاني بكفاءة الآن.`
+            : 'اكتمل الفحص — لم يستجب أي نموذج بنجاح حالياً؛ أضف أو حدّث مفتاح API مجاني ثم أعد الفحص.',
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'تعذر فحص النماذج المجانية.',
+      });
+    } finally {
+      setProbingProviderId(null);
+    }
+  };
+
+  const handleAdoptFreeModel = async (keyId: string, modelId: string, providerLabel: string) => {
+    if (!adminToken || busyAction) return;
+    setBusyAction(`adopt-model-${modelId}`);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/admin/vault/ai-keys/${encodeURIComponent(keyId)}`, {
+        method: 'PATCH',
+        headers: authHeaders(),
+        body: JSON.stringify({ model: modelId }),
+      });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
+      const data = (await res.json()) as VaultStateResponse & {
+        testResult?: { ok: boolean; error?: string };
+      };
+      if (!res.ok) throw new Error(data.error || 'تعذر اعتماد النموذج.');
+      applyState(data);
+      await fetchFreeModels();
+      await onVaultChanged();
+      setFeedback({
+        type: data.testResult?.ok === false ? 'err' : 'ok',
+        text:
+          data.testResult?.ok === false
+            ? `تم حفظ ${modelId}، لكن الفحص أرجع: ${data.testResult.error || 'تحقق من الحالة'}`
+            : `تم اعتماد النموذج "${modelId}" افتراضياً لمزود ${providerLabel} وتفعيله في المساعد الذكي.`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'تعذر اعتماد النموذج.',
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleAutoRepairAllAiKeys = async () => {
+    if (!adminToken || busyAction) return;
+    setBusyAction('auto-repair-all');
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/admin/vault/ai-keys/auto-repair-all', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: authHeaders(),
+      });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
+      const data = (await res.json()) as VaultStateResponse & {
+        repairSummary?: { total: number; fixedCount: number; failedCount: number };
+      };
+      if (!res.ok) throw new Error(data.error || 'تعذر تشغيل الإصلاح التلقائي للمفاتيح.');
+      applyState(data);
+      await onVaultChanged();
+      const s = data.repairSummary || { total: 0, fixedCount: 0, failedCount: 0 };
+      setFeedback({
+        type: s.fixedCount > 0 ? 'ok' : 'err',
+        text:
+          s.total === 0
+            ? 'لا توجد مفاتيح مسجلة للإصلاح — أضف مفتاح Groq أو OpenRouter مجاني أولاً.'
+            : s.fixedCount > 0
+              ? `تم فحص وإصلاح ${s.fixedCount} من أصل ${s.total} مفتاح تلقائياً وضبطها على أفضل نموذج شغال.`
+              : `لم ينجح أي مفتاح من ${s.total} (تأكد من صحة قيم المفاتيح أو استبدلها من الزر المجاور).`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'تعذر تشغيل الإصلاح التلقائي.',
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleAutoRepairSingleKey = async (keyId: string) => {
+    if (!adminToken || busyAction) return;
+    setBusyAction(`repair-key-${keyId}`);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/admin/vault/ai-keys/${encodeURIComponent(keyId)}/auto-repair`, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: authHeaders(),
+      });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
+      const data = (await res.json()) as VaultStateResponse & {
+        repairResult?: { ok: boolean; workingModel?: string; message?: string };
+      };
+      if (!res.ok) throw new Error(data.error || 'تعذر إصلاح المفتاح.');
+      applyState(data);
+      await onVaultChanged();
+      setFeedback({
+        type: data.repairResult?.ok ? 'ok' : 'err',
+        text: data.repairResult?.message || 'تم فحص المفتاح.',
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'تعذر إصلاح المفتاح.',
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSaveSystemOverride = async (e: React.FormEvent, varKey: string) => {
+    e.preventDefault();
+    if (!adminToken || !overrideSystemVal.trim() || busyAction) return;
+    setBusyAction(`override-${varKey}`);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/admin/vault/system-override', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: authHeaders(),
+        body: JSON.stringify({ key: varKey, value: overrideSystemVal.trim() }),
+      });
+      if (res.status === 401) {
+        onAdminSessionInvalid?.();
+        return;
+      }
+      const data = (await res.json()) as VaultStateResponse & {
+        testResult?: { ok: boolean; message?: string };
+      };
+      if (!res.ok) throw new Error(data.error || 'تعذر حفظ القيمة الجديدة.');
+      applyState(data);
+      setOverrideSystemKey(null);
+      setOverrideSystemVal('');
+      setShowOverrideSystemVal(false);
+      await onVaultChanged();
+      setFeedback({
+        type: data.testResult && !data.testResult.ok ? 'err' : 'ok',
+        text: data.testResult
+          ? data.testResult.ok
+            ? `تم تحديث ${varKey} داخل المتجر وتجربته بنجاح بدون مغادرة الصفحة.`
+            : `تم حفظ ${varKey}، لكن الفحص أرجع: ${data.testResult.message || 'تحقق من المفتاح'}`
+          : `تم حفظ وتفعيل ${varKey} داخل الخزنة بنجاح.`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'تعذر حفظ القيمة الجديدة.',
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   useEffect(() => {
     fetchVaultState();
   }, [fetchVaultState]);
@@ -854,7 +1121,10 @@ export function AdminVaultPanel({
     if (sectionTab === 'reveal') {
       fetchRevealSecrets();
     }
-  }, [sectionTab, fetchRevealSecrets]);
+    if (sectionTab === 'models') {
+      fetchFreeModels();
+    }
+  }, [sectionTab, fetchRevealSecrets, fetchFreeModels]);
 
   const serializeExtraFieldsForApi = (list: EditableExtraField[]) =>
     list
@@ -1705,6 +1975,7 @@ export function AdminVaultPanel({
             { id: 'variables', label: `كل المتغيرات والتوكينات (${customVariables.length})` },
             { id: 'reveal', label: 'كشف التوكينات والأسرار' },
             { id: 'ai', label: `مفاتيح الـ AI (${aiKeys.length})` },
+            { id: 'models', label: 'النماذج المجانية وفحصها' },
             { id: 'databases', label: `قواعد البيانات (${databases.length + 1})` },
             { id: 'diagnose', label: 'مصلح الأخطاء الذكي' },
             { id: 'backup', label: 'النسخ الاحتياطي وجوجل درايف' },
@@ -2426,29 +2697,93 @@ export function AdminVaultPanel({
                       <th className="py-2 px-2">الوصف</th>
                       <th className="py-2 px-2">الحالة</th>
                       <th className="py-2 px-2">معاينة</th>
+                      <th className="py-2 px-2">تعديل / إصلاح</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-stone-100 dark:divide-slate-800">
-                    {systemVariables.map((sv) => (
-                      <tr key={sv.key}>
-                        <td dir="ltr" className="py-2.5 px-2 font-mono font-semibold text-right">
-                          {sv.key}
-                        </td>
-                        <td className="py-2.5 px-2 text-slate-600 dark:text-slate-300">{sv.label}</td>
-                        <td className="py-2.5 px-2 whitespace-nowrap">
-                          {sv.configured ? (
-                            <span className="text-emerald-700 dark:text-emerald-400 font-medium">
-                              {sv.source === 'vault' ? 'مضبوط (الخزنة)' : 'مضبوط (Secrets)'}
-                            </span>
-                          ) : (
-                            <span className="text-amber-600 dark:text-amber-400">غير مضبوط</span>
+                    {systemVariables.map((sv) => {
+                      const canOverride =
+                        sv.key !== 'ADMIN_PASSWORD' &&
+                        sv.key !== 'VAULT_MASTER_KEY' &&
+                        sv.key !== 'SESSION_SECRET';
+                      const isEditingRow = overrideSystemKey === sv.key;
+                      return (
+                        <React.Fragment key={sv.key}>
+                          <tr>
+                            <td dir="ltr" className="py-2.5 px-2 font-mono font-semibold text-right">
+                              {sv.key}
+                            </td>
+                            <td className="py-2.5 px-2 text-slate-600 dark:text-slate-300">{sv.label}</td>
+                            <td className="py-2.5 px-2 whitespace-nowrap">
+                              {sv.configured ? (
+                                <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                                  {sv.source === 'vault' ? 'مضبوط (الخزنة)' : 'مضبوط (Secrets)'}
+                                </span>
+                              ) : (
+                                <span className="text-amber-600 dark:text-amber-400">غير مضبوط</span>
+                              )}
+                            </td>
+                            <td dir="ltr" className="py-2.5 px-2 font-mono text-slate-500 text-right">
+                              {sv.maskedPreview || '—'}
+                            </td>
+                            <td className="py-2.5 px-2 whitespace-nowrap">
+                              {canOverride ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (isEditingRow) {
+                                      setOverrideSystemKey(null);
+                                      setOverrideSystemVal('');
+                                    } else {
+                                      setOverrideSystemKey(sv.key);
+                                      setOverrideSystemVal('');
+                                      setShowOverrideSystemVal(false);
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-stone-100 dark:bg-slate-800 hover:border-teal-600 border border-stone-200 dark:border-slate-700 rounded-lg"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                  {isEditingRow ? 'إغلاق' : sv.configured ? 'إصلاح / استبدال' : 'ضبط هنا'}
+                                </button>
+                              ) : (
+                                <span className="text-[11px] text-slate-400">من إعدادات الخادم</span>
+                              )}
+                            </td>
+                          </tr>
+                          {isEditingRow && (
+                            <tr className="bg-teal-50/50 dark:bg-teal-950/20">
+                              <td colSpan={5} className="p-3">
+                                <form
+                                  onSubmit={(e) => handleSaveSystemOverride(e, sv.key)}
+                                  className="flex flex-wrap items-center gap-2"
+                                >
+                                  <div className="flex-1 min-w-[220px]">
+                                    <TokenInputWithPaste
+                                      required
+                                      value={overrideSystemVal}
+                                      onChangeValue={setOverrideSystemVal}
+                                      isSecret
+                                      showSecret={showOverrideSystemVal}
+                                      onToggleSecret={() => setShowOverrideSystemVal((p) => !p)}
+                                      placeholder={`الصق القيمة الجديدة لـ ${sv.key}`}
+                                      className="py-1.5 text-xs"
+                                      ariaLabel={sv.key}
+                                    />
+                                  </div>
+                                  <button
+                                    type="submit"
+                                    disabled={busyAction === `override-${sv.key}` || !overrideSystemVal.trim()}
+                                    className="px-3.5 py-1.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg"
+                                  >
+                                    {busyAction === `override-${sv.key}` ? 'جاري الحفظ...' : 'حفظ وتشغيل الآن'}
+                                  </button>
+                                </form>
+                              </td>
+                            </tr>
                           )}
-                        </td>
-                        <td dir="ltr" className="py-2.5 px-2 font-mono text-slate-500 text-right">
-                          {sv.maskedPreview || '—'}
-                        </td>
-                      </tr>
-                    ))}
+                        </React.Fragment>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -3008,7 +3343,7 @@ export function AdminVaultPanel({
               <KeyRound className="w-5 h-5 text-teal-700 dark:text-teal-400" />
               <h3 className="text-base font-bold">مفاتيح الذكاء الاصطناعي والتبديل الاحتياطي</h3>
             </div>
-            <div className="flex items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={handleScanAllAiKeys}
@@ -3016,7 +3351,23 @@ export function AdminVaultPanel({
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-teal-800 dark:text-teal-200 bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 hover:border-teal-600 disabled:opacity-50 rounded-lg transition-colors"
               >
                 <SearchCheck className="w-3.5 h-3.5" />
-                {busyAction === 'scan-all-keys' ? 'جاري الفحص...' : 'فحص كل المفاتيح تلقائياً'}
+                {busyAction === 'scan-all-keys' ? 'جاري الفحص...' : 'فحص كل المفاتيح'}
+              </button>
+              <button
+                type="button"
+                onClick={handleAutoRepairAllAiKeys}
+                disabled={busyAction === 'auto-repair-all'}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors"
+              >
+                <Wrench className="w-3.5 h-3.5" />
+                {busyAction === 'auto-repair-all' ? 'جاري الإصلاح...' : 'إصلاح كل المفاتيح تلقائياً'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setSectionTab('models')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-stone-100 dark:bg-slate-800 hover:border-teal-600 border border-stone-200 dark:border-slate-700 rounded-lg transition-colors"
+              >
+                عرض النماذج المجانية
               </button>
               <span className="text-xs text-slate-500 tabular-nums">
                 {aiKeys.length} مفتاح مكتشف
@@ -3095,7 +3446,16 @@ export function AdminVaultPanel({
                           disabled={busyAction === `test-key-${k.id}`}
                           className="px-2.5 py-1.5 text-xs font-medium bg-white dark:bg-slate-800 border border-stone-200 dark:border-slate-700 hover:border-teal-600 rounded-lg"
                         >
-                          فحص
+                          {busyAction === `test-key-${k.id}` ? 'فحص...' : 'فحص'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleAutoRepairSingleKey(k.id)}
+                          disabled={busyAction === `repair-key-${k.id}`}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-teal-800 dark:text-teal-200 bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 hover:border-teal-600 rounded-lg"
+                        >
+                          <Wrench className="w-3 h-3" />
+                          {busyAction === `repair-key-${k.id}` ? 'جاري الإصلاح...' : 'إصلاح تلقائي'}
                         </button>
                         <button
                           type="button"
@@ -3394,6 +3754,211 @@ export function AdminVaultPanel({
           </button>
         </form>
       </section>
+      )}
+
+      {/* Free AI Models Explorer & Live Per-Model Tester */}
+      {sectionTab === 'models' && (
+        <section className="space-y-5">
+          <div className="bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 rounded-2xl p-6 flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1 max-w-2xl">
+              <h3 className="text-base font-bold flex items-center gap-2 text-slate-900 dark:text-slate-50">
+                <Sparkles className="w-5 h-5 text-teal-700 dark:text-teal-400" />
+                دليل وفحص جميع نماذج الذكاء الاصطناعي المجانية (Groq و OpenRouter والمزودات المجانية)
+              </h3>
+              <p className="text-xs text-slate-500 leading-relaxed">
+                اضغط «فحص كل النماذج المجانية الآن» للتجربة الحية المباشرة لكل نموذج على حدة (بما فيها كل نماذج Groq المتوفرة)، ومعرفة أي نموذج يعمل حالياً وأيها متوقف أو محدود، واعتماد أي نموذج شغال بنقرة واحدة.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => handleProbeFreeModels()}
+                disabled={Boolean(probingProviderId) || freeModelsLoading}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors"
+              >
+                <SearchCheck className="w-4 h-4" />
+                {probingProviderId === '__ALL__'
+                  ? 'جاري الفحص الحقيقي لكل النماذج...'
+                  : 'فحص كل النماذج المجانية الآن'}
+              </button>
+              <button
+                type="button"
+                onClick={() => fetchFreeModels()}
+                disabled={freeModelsLoading}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 rounded-lg"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${freeModelsLoading ? 'animate-spin' : ''}`} />
+                تحديث
+              </button>
+            </div>
+          </div>
+
+          {freeModelsLoading && !freeModelsReport ? (
+            <div className="bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 rounded-2xl p-8 text-center text-xs text-slate-500">
+              جاري تحميل قائمة النماذج المجانية وفحص حالة المفاتيح...
+            </div>
+          ) : (
+            <div className="space-y-5">
+              {(freeModelsReport?.providers || []).map((prov) => {
+                const workingCount = prov.models.filter((m) => m.status === 'working').length;
+                const isProbingThis =
+                  probingProviderId === prov.providerId || probingProviderId === '__ALL__';
+                return (
+                  <div
+                    key={prov.providerId}
+                    className="bg-white dark:bg-[#161B22] border border-stone-200 dark:border-slate-800 rounded-2xl p-5 space-y-4"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-stone-100 dark:border-slate-800">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                            {prov.providerLabel}
+                          </h4>
+                          {prov.hasKey ? (
+                            <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                              مربوط: {prov.activeKeyLabel || 'مفتاح نشط'}
+                            </span>
+                          ) : (
+                            <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                              غير مربوط بمفتاح بعد
+                            </span>
+                          )}
+                          {typeof prov.liveListedCount === 'number' && prov.liveListedCount > 0 && (
+                            <span className="text-[11px] font-mono px-2 py-0.5 rounded-md bg-stone-100 dark:bg-slate-900 text-slate-600 dark:text-slate-300">
+                              متاح في الحساب: {prov.liveListedCount} نموذج
+                            </span>
+                          )}
+                          {workingCount > 0 && (
+                            <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                              يعمل الآن: {workingCount}
+                            </span>
+                          )}
+                        </div>
+                        {prov.baseUrl && (
+                          <div dir="ltr" className="text-[11px] font-mono text-slate-400 text-right">
+                            {prov.baseUrl}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        {prov.hasKey ? (
+                          <button
+                            type="button"
+                            onClick={() => handleProbeFreeModels(prov.providerId)}
+                            disabled={Boolean(probingProviderId)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-teal-800 dark:text-teal-200 bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 hover:border-teal-600 disabled:opacity-50 rounded-lg"
+                          >
+                            <Activity className={`w-3.5 h-3.5 ${isProbingThis ? 'animate-spin' : ''}`} />
+                            {isProbingThis ? 'جاري الفحص...' : `فحص نماذج ${prov.providerLabel}`}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const preset = FREE_AI_CLIENT_PRESETS.find((p) => p.id === prov.providerId);
+                              if (preset) {
+                                setKeyProvider(preset.provider);
+                                setKeyLabel(preset.label);
+                                setKeyBaseUrl(preset.provider === 'openai_compatible' ? preset.baseUrl : '');
+                                setKeyModel(preset.defaultModel);
+                              }
+                              setSectionTab('ai');
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            إضافة مفتاح {prov.providerLabel}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                      {prov.models.map((m) => {
+                        const statusText =
+                          m.status === 'working'
+                            ? `شغال الآن${m.latencyMs ? ` (${m.latencyMs}ms)` : ''}`
+                            : m.status === 'rate_limited'
+                              ? 'مضغوط (429)'
+                              : m.status === 'failed'
+                                ? 'غير شغال حالياً'
+                                : m.status === 'no_key'
+                                  ? 'بانتظار المفتاح'
+                                  : 'جاهز للفحص';
+                        const statusColor =
+                          m.status === 'working'
+                            ? 'text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800'
+                            : m.status === 'rate_limited'
+                              ? 'text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800'
+                              : m.status === 'failed'
+                                ? 'text-rose-700 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/30 border-rose-200 dark:border-rose-900'
+                                : 'text-slate-600 dark:text-slate-300 bg-stone-50 dark:bg-slate-900 border-stone-200 dark:border-slate-800';
+                        const kindLabel =
+                          m.kind === 'vision' ? 'رؤية وصور' : m.kind === 'audio' ? 'تفريغ صوت' : 'دردشة سريعة';
+
+                        return (
+                          <div
+                            key={`${prov.providerId}_${m.id}`}
+                            className={`p-3.5 rounded-xl border space-y-2 flex flex-col justify-between ${statusColor}`}
+                          >
+                            <div className="space-y-1">
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <div className="text-xs font-bold truncate">{m.title}</div>
+                                  <div dir="ltr" className="text-[11px] font-mono opacity-80 truncate text-right">
+                                    {m.id}
+                                  </div>
+                                </div>
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/80 dark:bg-slate-950/70 border border-current/20 shrink-0">
+                                  {kindLabel}
+                                </span>
+                              </div>
+                              <p className="text-[11px] opacity-85 leading-relaxed">{m.freeTierNote}</p>
+                              {m.error && (
+                                <p className="text-[10px] text-rose-700 dark:text-rose-300 break-words">
+                                  {m.error}
+                                </p>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-current/15">
+                              <span className="text-[11px] font-semibold inline-flex items-center gap-1">
+                                {m.status === 'working' && <CheckCircle2 className="w-3.5 h-3.5" />}
+                                {m.status === 'failed' && <XCircle className="w-3.5 h-3.5" />}
+                                {statusText}
+                              </span>
+                              {prov.hasKey && prov.activeKeyId && m.kind !== 'audio' && (
+                                <button
+                                  type="button"
+                                  disabled={m.isActiveOnKey || busyAction === `adopt-model-${m.id}`}
+                                  onClick={() =>
+                                    handleAdoptFreeModel(prov.activeKeyId!, m.id, prov.providerLabel)
+                                  }
+                                  className={`px-2.5 py-1 text-[11px] font-semibold rounded-lg transition-colors ${
+                                    m.isActiveOnKey
+                                      ? 'bg-emerald-700 text-white opacity-90 cursor-default'
+                                      : 'bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-100 border border-stone-300 dark:border-slate-700 hover:border-teal-600'
+                                  }`}
+                                >
+                                  {m.isActiveOnKey
+                                    ? 'معتمد حالياً'
+                                    : busyAction === `adopt-model-${m.id}`
+                                      ? 'جاري الحفظ...'
+                                      : 'اعتماد النموذج'}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
       )}
 
       {/* AI Error Specialist & Code Generator */}

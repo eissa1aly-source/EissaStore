@@ -22,6 +22,9 @@ import {
   fetchUserInquiries,
   saveCloudInquiry,
   deleteCloudInquiry,
+  fetchUserInvoices,
+  saveCloudInvoice,
+  deleteCloudInvoice,
   fetchEncryptedAdminVault,
   saveEncryptedAdminVault,
   generateSafeId,
@@ -31,6 +34,7 @@ import {
   type CustomerInquiryItem,
   type OrderStatus,
   type ProductItem,
+  type StoreInvoiceItem,
   type StoreOrderItem,
   type StoreProfileItem,
   type VoiceName,
@@ -49,6 +53,10 @@ import { FreeStackGuide } from './components/FreeStackGuide';
 import { AdminVaultPanel } from './components/AdminVaultPanel';
 import { FreeCloudStorageTab } from './components/FreeCloudStorageTab';
 import { AdminMediaMatcherView } from './components/AdminMediaMatcherView';
+import {
+  AdminCommerceStudio,
+  type InvoicePrefillOrder,
+} from './components/AdminCommerceStudio';
 import { SCHEMA_LIMITS } from './lib/firebase';
 
 type ActiveTab =
@@ -56,6 +64,7 @@ type ActiveTab =
   | 'mediaMatcher'
   | 'assistant'
   | 'channels'
+  | 'commerceStudio'
   | 'images'
   | 'vault'
   | 'storage'
@@ -64,7 +73,7 @@ type ActiveTab =
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('store');
   const [vaultInitialTab, setVaultInitialTab] = useState<
-    'variables' | 'reveal' | 'ai' | 'databases' | 'diagnose' | 'backup'
+    'variables' | 'reveal' | 'ai' | 'models' | 'databases' | 'diagnose' | 'backup'
   >('variables');
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -109,6 +118,20 @@ export default function App() {
   const [cart, setCart] = useState<CartEntry[]>([]);
   const [orders, setOrders] = useState<StoreOrderItem[]>([]);
   const [inquiries, setInquiries] = useState<CustomerInquiryItem[]>([]);
+  const [invoices, setInvoices] = useState<StoreInvoiceItem[]>(() => {
+    try {
+      const saved = localStorage.getItem('eissa_admin_invoices');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // Ignore storage error
+    }
+    return [];
+  });
+  const [commerceSubTab, setCommerceSubTab] = useState<'excel' | 'catalog' | 'invoices'>('excel');
+  const [invoicePrefillOrder, setInvoicePrefillOrder] = useState<InvoicePrefillOrder | null>(null);
 
   const [isDark, setIsDark] = useState<boolean>(() => {
     try {
@@ -159,7 +182,7 @@ export default function App() {
   }, [isDark]);
 
   useEffect(() => {
-    if (!isAdmin && activeTab !== 'store') {
+    if (!isAdmin && activeTab !== 'store' && activeTab !== 'assistant') {
       setActiveTab('store');
     }
   }, [isAdmin, activeTab]);
@@ -265,13 +288,15 @@ export default function App() {
       setUser(nextUser);
       if (nextUser) {
         try {
-          const [prefs, profile, cloudProducts, cloudOrders, cloudInquiries] = await Promise.all([
-            ensureUserProfile(nextUser, 'auto', voiceName),
-            fetchOrCreateStoreProfile(nextUser.uid),
-            fetchUserProducts(nextUser.uid),
-            fetchUserOrders(nextUser.uid),
-            fetchUserInquiries(nextUser.uid),
-          ]);
+          const [prefs, profile, cloudProducts, cloudOrders, cloudInquiries, cloudInvoices] =
+            await Promise.all([
+              ensureUserProfile(nextUser, 'auto', voiceName),
+              fetchOrCreateStoreProfile(nextUser.uid),
+              fetchUserProducts(nextUser.uid),
+              fetchUserOrders(nextUser.uid),
+              fetchUserInquiries(nextUser.uid),
+              fetchUserInvoices(nextUser.uid).catch(() => []),
+            ]);
           setProvider(prefs.preferredProvider === 'groq' ? 'groq' : 'auto');
           setVoiceName(prefs.preferredVoice);
           setStoreProfile(
@@ -281,6 +306,14 @@ export default function App() {
           );
           setOrders(cloudOrders);
           setInquiries(cloudInquiries);
+          if (cloudInvoices.length > 0) {
+            setInvoices(cloudInvoices);
+            try {
+              localStorage.setItem('eissa_admin_invoices', JSON.stringify(cloudInvoices));
+            } catch {
+              // Ignore
+            }
+          }
 
           if (cloudProducts.length > 0) {
             const hydrated = await Promise.all(
@@ -689,6 +722,56 @@ export default function App() {
     }
   };
 
+  const handleSaveInvoice = async (
+    invoice: Omit<StoreInvoiceItem, 'createdAtMs' | 'updatedAtMs'>,
+    isNew: boolean,
+  ) => {
+    if (!isAdmin) return;
+    const now = Date.now();
+    const ownerId = user?.uid || 'guest';
+    const existing = invoices.find((inv) => inv.id === invoice.id);
+    const fullInvoice: StoreInvoiceItem = {
+      ...invoice,
+      ownerId,
+      createdAtMs: existing?.createdAtMs || now,
+      updatedAtMs: now,
+    };
+    const nextList = existing
+      ? invoices.map((inv) => (inv.id === invoice.id ? fullInvoice : inv))
+      : [fullInvoice, ...invoices];
+    setInvoices(nextList);
+    try {
+      localStorage.setItem('eissa_admin_invoices', JSON.stringify(nextList));
+    } catch {
+      // Ignore storage error
+    }
+    if (user) {
+      try {
+        await saveCloudInvoice({ ...invoice, ownerId: user.uid }, isNew || !existing);
+      } catch {
+        setDbFailoverNotice(
+          'تم حفظ الفاتورة محلياً بنجاح، وتعذرت المزامنة مع Firestore مؤقتاً.',
+        );
+        window.setTimeout(() => setDbFailoverNotice(null), 5000);
+      }
+    }
+  };
+
+  const handleDeleteInvoice = async (invoiceId: string) => {
+    if (!isAdmin) return;
+    const target = invoices.find((inv) => inv.id === invoiceId);
+    const nextList = invoices.filter((inv) => inv.id !== invoiceId);
+    setInvoices(nextList);
+    try {
+      localStorage.setItem('eissa_admin_invoices', JSON.stringify(nextList));
+    } catch {
+      // Ignore
+    }
+    if (user && target && target.ownerId === user.uid) {
+      await deleteCloudInvoice(invoiceId).catch(() => {});
+    }
+  };
+
   return (
     <ErrorBoundary>
       <div
@@ -782,6 +865,19 @@ export default function App() {
             >
               المتجر
             </button>
+            {!isAdmin && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('assistant')}
+                className={`py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                  activeTab === 'assistant'
+                    ? 'border-teal-700 text-slate-900 dark:text-slate-50'
+                    : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                المساعد الذكي
+              </button>
+            )}
             {isAdmin && (
               <>
                 <button
@@ -819,6 +915,20 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  onClick={() => {
+                    setCommerceSubTab('excel');
+                    setActiveTab('commerceStudio');
+                  }}
+                  className={`py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                    activeTab === 'commerceStudio'
+                      ? 'border-teal-700 text-slate-900 dark:text-slate-50'
+                      : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  }`}
+                >
+                  الإكسل والكتالوج والفواتير
+                </button>
+                <button
+                  type="button"
                   onClick={() => setActiveTab('images')}
                   className={`py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                     activeTab === 'images'
@@ -835,12 +945,28 @@ export default function App() {
                     setActiveTab('vault');
                   }}
                   className={`py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-                    activeTab === 'vault' && vaultInitialTab !== 'reveal'
+                    activeTab === 'vault' &&
+                    vaultInitialTab !== 'reveal' &&
+                    vaultInitialTab !== 'models'
                       ? 'border-teal-700 text-slate-900 dark:text-slate-50'
                       : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                   }`}
                 >
                   المتغيرات والتوكينات
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setVaultInitialTab('models');
+                    setActiveTab('vault');
+                  }}
+                  className={`py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                    activeTab === 'vault' && vaultInitialTab === 'models'
+                      ? 'border-teal-700 text-slate-900 dark:text-slate-50'
+                      : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  }`}
+                >
+                  النماذج المجانية
                 </button>
                 <button
                   type="button"
@@ -934,7 +1060,7 @@ export default function App() {
             />
           )}
 
-          {isAdmin && activeTab === 'assistant' && (
+          {activeTab === 'assistant' && (
             <StoreAssistantView
               isAdmin={isAdmin}
               adminToken={adminToken}
@@ -953,6 +1079,15 @@ export default function App() {
               onPublishProducts={handlePublishExtractedProducts}
               onOpenStorefront={() => setActiveTab('store')}
               onOpenMediaMatcher={isAdmin ? () => setActiveTab('mediaMatcher') : undefined}
+              onOpenFreeModelsTab={
+                isAdmin
+                  ? () => {
+                      setVaultInitialTab('models');
+                      setActiveTab('vault');
+                    }
+                  : undefined
+              }
+              onOpenAdminLogin={openAdminAuthModal}
               onVaultChanged={syncEncryptedVaultBackup}
             />
           )}
@@ -981,6 +1116,33 @@ export default function App() {
               firebaseMetrics={firebaseMetrics}
               onVaultChanged={syncEncryptedVaultBackup}
               onAdminSessionInvalid={handleAdminSessionInvalid}
+              onIssueInvoiceFromOrder={(order) => {
+                setInvoicePrefillOrder({
+                  orderId: order.id,
+                  customerName: order.customerName,
+                  customerPhone: order.customerPhone,
+                  customerAddress: order.customerAddress,
+                  currency: order.currency,
+                  itemsSummary: order.itemsSummary,
+                  totalAmount: order.totalAmount,
+                });
+                setCommerceSubTab('invoices');
+                setActiveTab('commerceStudio');
+              }}
+            />
+          )}
+
+          {isAdmin && activeTab === 'commerceStudio' && (
+            <AdminCommerceStudio
+              storeProfile={storeProfile}
+              products={products}
+              orders={orders}
+              invoices={invoices}
+              onSaveInvoice={handleSaveInvoice}
+              onDeleteInvoice={handleDeleteInvoice}
+              initialSubTab={commerceSubTab}
+              prefillOrder={invoicePrefillOrder}
+              onClearPrefillOrder={() => setInvoicePrefillOrder(null)}
             />
           )}
 

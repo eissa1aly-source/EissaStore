@@ -24,6 +24,7 @@ import {
   type VaultEnvHints,
   type VaultSecretsPayload,
   type VaultVariableCategory,
+  FREE_AI_MODELS_CATALOG,
   applyBulkVaultImport,
   buildAdminVaultRevealPayload,
   buildCustomVarAiCandidates,
@@ -40,13 +41,17 @@ import {
   encryptVaultPayload,
   extractCleanJsonFromAiText,
   fetchProductsFromSupabase,
+  findBestWorkingModelForRecord,
+  formatCleanAiErrorReason,
   getAllDatabasesOrdered,
+  getFallbackChatModelsForRecord,
   getMasterKeyMaterial,
   inferVisionModelsForRecord,
   isValidMetaNumericId,
   loadEncryptedVaultFromSupabase,
   mergeDynamicEnvIntoHints,
   pickWritableSupabaseDatabases,
+  probeFreeModelsCatalog,
   resolveAllAiCandidatesOrdered,
   resolveEffectiveMetaChannels,
   resolveOrderedAiKeys,
@@ -284,6 +289,7 @@ async function runChatAutoFailover(params: {
     params.preferredProvider,
     vaultSecrets,
     getEnvHints(),
+    ephemeralKeyTelemetry,
   );
   if (candidates.length === 0) {
     throw createAiKeyRequiredError(
@@ -292,6 +298,8 @@ async function runChatAutoFailover(params: {
   }
 
   let lastErr = 'تعذر الاتصال بمفاتيح الذكاء الاصطناعي المتاحة.';
+  const failureSummaries: string[] = [];
+
   for (const { record, isVault } of candidates) {
     if (record.provider === 'gemini') {
       try {
@@ -312,47 +320,63 @@ async function runChatAutoFailover(params: {
         }
       } catch (err) {
         const { isQuota, message } = isFailoverStatusError(err);
-        lastErr = message;
-        updateAiKeyTelemetry(record.id, isVault, isQuota ? 'rate_limited' : 'error', message);
+        lastErr = formatCleanAiErrorReason(message);
+        updateAiKeyTelemetry(record.id, isVault, isQuota ? 'rate_limited' : 'error', lastErr);
+        failureSummaries.push(`${record.label}: ${lastErr}`);
       }
       continue;
     }
 
-    const targetModel =
-      record.provider === 'groq'
-        ? params.model === 'llama-3.1-8b-instant'
-          ? 'llama-3.1-8b-instant'
-          : record.model || 'llama-3.3-70b-versatile'
-        : params.model && params.preferredProvider === 'openai_compatible'
-          ? params.model
-          : record.model || 'gpt-4o-mini';
+    const modelsToTry = getFallbackChatModelsForRecord(record, params.model).slice(0, 6);
+    const base = record.provider === 'groq' ? 'groq' : record.baseUrl || '';
+    if (!base) continue;
 
-    const out = await callOpenAiCompatibleChat(
-      record.apiKey,
-      record.provider === 'groq' ? 'groq' : record.baseUrl || '',
-      targetModel,
-      [
-        { role: 'system', content: params.systemInstruction },
-        ...params.messages.map((m) => ({ role: m.role, content: m.text })),
-      ],
-    );
+    let keyRateLimited = false;
+    let keyAuthFailed = false;
+    let keyErr = '';
+    let keyStatus: number | undefined;
 
-    if (out.ok && out.reply) {
-      updateAiKeyTelemetry(record.id, isVault, 'healthy');
-      return { reply: out.reply, providerUsed: record.label, modelUsed: targetModel };
+    for (const targetModel of modelsToTry) {
+      const out = await callOpenAiCompatibleChat(
+        record.apiKey,
+        base,
+        targetModel,
+        [
+          { role: 'system', content: params.systemInstruction },
+          ...params.messages.map((m) => ({ role: m.role, content: m.text })),
+        ],
+      );
+
+      if (out.ok && out.reply) {
+        updateAiKeyTelemetry(record.id, isVault, 'healthy');
+        return { reply: out.reply, providerUsed: record.label, modelUsed: targetModel };
+      }
+
+      keyStatus = out.status;
+      keyErr = out.error || lastErr;
+      lastErr = formatCleanAiErrorReason(keyErr, out.status);
+      if (out.status === 401 || out.status === 403) {
+        keyAuthFailed = true;
+        break;
+      }
+      if (out.status === 429) {
+        keyRateLimited = true;
+      }
     }
 
-    lastErr = out.error || lastErr;
+    const cleanKeyReason = formatCleanAiErrorReason(keyErr || lastErr, keyStatus);
     updateAiKeyTelemetry(
       record.id,
       isVault,
-      out.status === 429 ? 'rate_limited' : 'error',
-      lastErr,
+      keyRateLimited && !keyAuthFailed ? 'rate_limited' : 'error',
+      cleanKeyReason,
     );
+    failureSummaries.push(`${record.label}: ${cleanKeyReason}`);
   }
 
+  const detailText = failureSummaries.length > 0 ? failureSummaries.join(' | ') : lastErr;
   throw createAiKeyRequiredError(
-    `لم ينجح أي من المفاتيح المفحوصة (${candidates.length}). آخر رد: ${lastErr}`,
+    `لم ينجح أي من المفاتيح المفحوصة (${candidates.length}): ${detailText}`,
   );
 }
 
@@ -369,7 +393,12 @@ async function runVisionJsonAutoFailover<T = Record<string, unknown>>(params: {
   geminiSchema?: Record<string, unknown>;
   maxTokens?: number;
 }): Promise<{ parsed: T; providerUsed: string; modelUsed: string }> {
-  const candidates = resolveAllAiCandidatesOrdered('auto', vaultSecrets, getEnvHints());
+  const candidates = resolveAllAiCandidatesOrdered(
+    'auto',
+    vaultSecrets,
+    getEnvHints(),
+    ephemeralKeyTelemetry,
+  );
   if (candidates.length === 0) {
     throw createAiKeyRequiredError(
       'لم يتم العثور على مفتاح AI لتحليل الصور أو الملفات. أضف أي مفتاح AI مجاني (مثل Groq أو OpenRouter أو Mistral أو SambaNova) وسيستكمل التحليل تلقائياً.',
@@ -377,6 +406,7 @@ async function runVisionJsonAutoFailover<T = Record<string, unknown>>(params: {
   }
 
   let lastErr = 'لم تنجح أي من المفاتيح الحالية في معالجة الطلب.';
+  const failureSummaries: string[] = [];
   let triedVisionCapable = false;
 
   for (const { record, isVault } of candidates) {
@@ -406,8 +436,9 @@ async function runVisionJsonAutoFailover<T = Record<string, unknown>>(params: {
         return { parsed, providerUsed: record.label, modelUsed: 'gemini-4-hydrogen' };
       } catch (err) {
         const { isQuota, message } = isFailoverStatusError(err);
-        lastErr = message;
-        updateAiKeyTelemetry(record.id, isVault, isQuota ? 'rate_limited' : 'error', message);
+        lastErr = formatCleanAiErrorReason(message);
+        updateAiKeyTelemetry(record.id, isVault, isQuota ? 'rate_limited' : 'error', lastErr);
+        failureSummaries.push(`${record.label}: ${lastErr}`);
       }
       continue;
     }
@@ -439,6 +470,9 @@ async function runVisionJsonAutoFailover<T = Record<string, unknown>>(params: {
       (params.systemInstruction ? `${params.systemInstruction}\n` : '') +
       'أعد الرد بصيغة كائن JSON صالح فقط بدون أي علامات markdown أو شروحات خارجية.';
 
+    let providerErr = '';
+    let providerStatus: number | undefined;
+
     for (const modelName of modelsToTry.slice(0, 2)) {
       const out = await callOpenAiCompatibleChat(
         record.apiKey,
@@ -457,27 +491,35 @@ async function runVisionJsonAutoFailover<T = Record<string, unknown>>(params: {
           updateAiKeyTelemetry(record.id, isVault, 'healthy');
           return { parsed, providerUsed: record.label, modelUsed: modelName };
         } catch {
-          lastErr = 'أرجع المزود رداً غير مطابق لصيغة JSON.';
+          providerErr = 'أرجع المزود رداً غير مطابق لصيغة JSON.';
         }
       } else {
-        lastErr = out.error || lastErr;
+        providerStatus = out.status;
+        providerErr = out.error || lastErr;
         if (out.status === 401 || out.status === 403 || out.status === 429) {
-          updateAiKeyTelemetry(
-            record.id,
-            isVault,
-            out.status === 429 ? 'rate_limited' : 'error',
-            lastErr,
-          );
           break;
         }
       }
     }
+
+    if (providerErr) {
+      const cleanReason = formatCleanAiErrorReason(providerErr, providerStatus);
+      lastErr = cleanReason;
+      updateAiKeyTelemetry(
+        record.id,
+        isVault,
+        providerStatus === 429 ? 'rate_limited' : 'error',
+        cleanReason,
+      );
+      failureSummaries.push(`${record.label}: ${cleanReason}`);
+    }
   }
 
+  const summary = failureSummaries.length > 0 ? failureSummaries.join(' | ') : lastErr;
   throw createAiKeyRequiredError(
     !triedVisionCapable && params.images.length > 0
       ? 'المفاتيح الحالية لا تدعم تحليل الصور. أضف مفتاحاً مجانياً يدعم الرؤية مثل Groq أو OpenRouter (:free) أو SambaNova أو Mistral.'
-      : `تعذر إكمال التحليل عبر المفاتيح المتاحة (${candidates.length}). أضف مفتاحاً شغالاً أو افحص المفاتيح. (${lastErr})`,
+      : `تعذر إكمال التحليل عبر المفاتيح المتاحة (${candidates.length}): ${summary}`,
   );
 }
 
@@ -577,7 +619,6 @@ async function persistVaultState(): Promise<VaultDbSyncStatus> {
 
 async function ensureVaultHydrated(force = false): Promise<void> {
   if (vaultHydratedOnce && !force) return;
-  vaultHydratedOnce = true;
   const hints = getEnvHints();
 
   try {
@@ -600,6 +641,7 @@ async function ensureVaultHydrated(force = false): Promise<void> {
   if (dbs.length > 0) {
     const remote = await loadEncryptedVaultFromSupabase(dbs);
     if (remote) {
+      vaultHydratedOnce = true;
       if (remote.tableMissing) {
         dbSyncStatus = {
           synced: false,
@@ -623,6 +665,8 @@ async function ensureVaultHydrated(force = false): Promise<void> {
         };
       }
     }
+  } else {
+    vaultHydratedOnce = true;
   }
 }
 
@@ -851,7 +895,7 @@ async function startServer() {
       replaced,
       customVars,
     );
-    const allAi = resolveAllAiCandidatesOrdered('auto', vaultSecrets, env);
+    const allAi = resolveAllAiCandidatesOrdered('auto', vaultSecrets, env, ephemeralKeyTelemetry);
     const dbs = getAllTrackedDatabases();
 
     const metaEff = resolveEffectiveMetaChannels(vaultSecrets.metaChannels, env);
@@ -862,7 +906,9 @@ async function startServer() {
       openaiCompatibleConfigured: customKeys.length > 0,
       anyAiConfigured: allAi.length > 0,
       availableKeyCount: allAi.length,
-      workingProviders: Array.from(new Set(allAi.map((c) => c.record.label))).slice(0, 8),
+      workingProviders: Array.from(
+        new Set(allAi.filter((c) => c.record.lastStatus !== 'error').map((c) => c.record.label)),
+      ).slice(0, 8),
       supabaseConfigured: dbs.length > 0,
       whatsappWebhookConfigured: Boolean(
         metaEff.whatsappAccessToken && metaEff.whatsappPhoneNumberId,
@@ -875,11 +921,20 @@ async function startServer() {
           tts: 'gemini-3.8-flash-lite-tts',
         },
         groq: {
-          chat: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'],
+          chat: FREE_AI_MODELS_CATALOG.filter((m) => m.providerId === 'groq' && m.kind !== 'audio').map((m) => m.id),
           transcribe: 'whisper-large-v3-turbo',
         },
       },
     });
+  });
+
+  // Public read of available free models & configured providers (zero secrets)
+  app.get('/api/free-models', async (_req: Request, res: Response) => {
+    const report = await probeFreeModelsCatalog(vaultSecrets, getEnvHints(), {
+      probeLive: false,
+      ephemeralTelemetry: ephemeralKeyTelemetry,
+    });
+    res.json(report);
   });
 
   // Admin Auth Routes (server-side verification only)
@@ -1050,16 +1105,9 @@ async function startServer() {
     }
   });
 
-  app.post('/api/admin/vault/export-bundle', requireAdmin, async (req: Request, res: Response) => {
+  const handleExportBundleAuthorized = async (_req: Request, res: Response) => {
     try {
       res.setHeader('Cache-Control', 'no-store');
-      const { password } = req.body as { password?: string };
-      if (typeof password !== 'string' || !password || !verifyAdminPassword(password)) {
-        return res.status(403).json({
-          code: 'WRONG_UNLOCK_PASSWORD',
-          error: 'يرجى إدخال كلمة مرور الأدمن الصحيحة لتأكيد تنزيل ملف التوكينات الكامل.',
-        });
-      }
       const bundle = buildVaultFullExportBundle(vaultSecrets, getEnvHints());
       const master = getMasterKeyMaterial(getEnvHints(), getSessionSecretKey());
       const encryptedBlob = await encryptVaultPayload(vaultSecrets, master);
@@ -1069,7 +1117,10 @@ async function startServer() {
         error: err instanceof Error ? err.message : 'تعذر تجهيز ملف التوكينات الكامل.',
       });
     }
-  });
+  };
+
+  app.get('/api/admin/vault/export-bundle', requireAdmin, handleExportBundleAuthorized);
+  app.post('/api/admin/vault/export-bundle', requireAdmin, handleExportBundleAuthorized);
 
   app.post('/api/admin/vault/bulk-import', requireAdmin, async (req: Request, res: Response) => {
     try {
@@ -1165,6 +1216,252 @@ async function startServer() {
     }
   });
 
+  app.get('/api/admin/vault/free-models', requireAdmin, async (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const report = await probeFreeModelsCatalog(vaultSecrets, getEnvHints(), { probeLive: false });
+    return res.json(report);
+  });
+
+  app.post('/api/admin/vault/free-models/probe', requireAdmin, async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const { providerId } = (req.body || {}) as { providerId?: string };
+    const report = await probeFreeModelsCatalog(vaultSecrets, getEnvHints(), {
+      providerId: typeof providerId === 'string' && providerId.trim() ? providerId.trim() : undefined,
+      probeLive: true,
+    });
+
+    // Sync telemetry onto active keys based on live probe results
+    for (const pSummary of report.providers) {
+      if (!pSummary.hasKey || !pSummary.activeKeyId) continue;
+      const isVault = vaultSecrets.aiKeys.some((k) => k.id === pSummary.activeKeyId);
+      const anyWorking = pSummary.models.some((m) => m.status === 'working');
+      const currentProbe = pSummary.models.find((m) => m.isActiveOnKey);
+      if (anyWorking) {
+        updateAiKeyTelemetry(pSummary.activeKeyId, isVault, 'healthy');
+      } else if (currentProbe && currentProbe.status !== 'untested' && currentProbe.status !== 'no_key') {
+        updateAiKeyTelemetry(
+          pSummary.activeKeyId,
+          isVault,
+          currentProbe.status === 'rate_limited' ? 'rate_limited' : 'error',
+          currentProbe.error,
+        );
+      }
+    }
+
+    return res.json({
+      ...report,
+      vaultState: buildVaultPublicState(),
+    });
+  });
+
+  // In-app direct override / repair for System Env Variables & Host Secrets (no external dashboard needed)
+  app.post('/api/admin/vault/system-override', requireAdmin, async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const { key, value, model, baseUrl } = req.body as {
+        key?: string;
+        value?: string;
+        model?: string;
+        baseUrl?: string;
+      };
+      const upperKey = sanitizeCustomVarName(key || '').toUpperCase();
+      const cleanValue = typeof value === 'string' ? value.trim() : '';
+      if (!upperKey) {
+        return res.status(400).json({ error: 'اسم المتغير غير صالح.' });
+      }
+      if (!cleanValue || cleanValue.length < 2) {
+        return res.status(400).json({ error: 'يرجى إدخال القيمة الجديدة للمتغير أو التوكين.' });
+      }
+
+      if (upperKey === 'ADMIN_PASSWORD' || upperKey === 'VAULT_MASTER_KEY' || upperKey === 'SESSION_SECRET') {
+        return res.status(400).json({
+          error: 'أسرار الجلسة والتشفير الأساسية تُدار من إعدادات الخادم ولا تُستبدل عبر الخزنة.',
+        });
+      }
+
+      const entries: Array<{ key: string; value: string; label?: string }> = [
+        { key: upperKey, value: cleanValue },
+      ];
+      if (upperKey === 'OPENAI_COMPATIBLE_API_KEY' && baseUrl && baseUrl.trim()) {
+        entries.push({ key: 'OPENAI_COMPATIBLE_BASE_URL', value: baseUrl.trim() });
+      }
+
+      // If AI key already exists in vault with matching preset/env, update in place instead of duplicating
+      const aiEnvToVaultId = `env_${upperKey.toLowerCase()}`;
+      const existingEnvAi = buildEnvAiCandidates(getEnvHints()).find((k) => k.id === aiEnvToVaultId);
+      if (existingEnvAi) {
+        const cleanBase =
+          existingEnvAi.provider === 'openai_compatible'
+            ? validateCustomAiBaseUrl(baseUrl || existingEnvAi.baseUrl || '')
+            : undefined;
+        const rec: VaultAiKeyRecord = {
+          ...existingEnvAi,
+          id: createVaultId('key'),
+          label: existingEnvAi.label.replace(' (Secrets)', '').replace(' (Variables)', ''),
+          apiKey: cleanValue,
+          baseUrl: cleanBase,
+          model: (model || existingEnvAi.model || '').trim() || existingEnvAi.model,
+          priority: 1,
+          enabled: true,
+        };
+        const check = await testAiKeyReachability(rec);
+        rec.lastStatus = check.status;
+        rec.lastCheckedAt = Date.now();
+        rec.lastError = check.ok ? undefined : check.message;
+        if (check.suggestedModel && !model) rec.model = check.suggestedModel;
+
+        vaultSecrets.aiKeys = [
+          rec,
+          ...vaultSecrets.aiKeys.filter((k) => k.apiKey.trim() !== cleanValue),
+        ];
+        const replaced = new Set(vaultSecrets.replacedEnvIds || []);
+        replaced.add(aiEnvToVaultId);
+        vaultSecrets.replacedEnvIds = Array.from(replaced);
+        await persistVaultState().catch(() => {});
+        return res.json({
+          ...buildVaultPublicState(),
+          repairedKey: upperKey,
+          testResult: check,
+        });
+      }
+
+      const applied = applyBulkVaultImport(vaultSecrets, { entries });
+      vaultSecrets = applied.nextVault;
+      await persistVaultState().catch(() => {});
+      return res.json({
+        ...buildVaultPublicState(),
+        repairedKey: upperKey,
+      });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'تعذر تعديل المتغير في الخزنة.',
+      });
+    }
+  });
+
+  app.post('/api/admin/vault/ai-keys/auto-repair-all', requireAdmin, async (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const env = getEnvHints();
+    const candidates = resolveAllAiCandidatesOrdered('auto', vaultSecrets, env);
+    const repaired: Array<{ id: string; label: string; ok: boolean; model?: string; message: string }> = [];
+
+    for (const { record, isVault } of candidates) {
+      const resRepair = await findBestWorkingModelForRecord(record);
+      if (resRepair.ok && resRepair.workingModel) {
+        if (isVault) {
+          vaultSecrets.aiKeys = vaultSecrets.aiKeys.map((k) =>
+            k.id === record.id
+              ? {
+                  ...k,
+                  model: resRepair.workingModel,
+                  lastStatus: 'healthy',
+                  lastError: undefined,
+                  lastCheckedAt: Date.now(),
+                }
+              : k,
+          );
+        } else {
+          // Promote working model override into vault for env/var keys
+          const promoted: VaultAiKeyRecord = {
+            ...record,
+            id: createVaultId('key'),
+            label: record.label.replace(' (Secrets)', '').replace(' (Variables)', ''),
+            model: resRepair.workingModel,
+            priority: 1,
+            lastStatus: 'healthy',
+            lastError: undefined,
+            lastCheckedAt: Date.now(),
+          };
+          vaultSecrets.aiKeys = [
+            promoted,
+            ...vaultSecrets.aiKeys.filter((k) => k.id !== promoted.id && k.apiKey !== promoted.apiKey),
+          ];
+          const replaced = new Set(vaultSecrets.replacedEnvIds || []);
+          replaced.add(record.id);
+          vaultSecrets.replacedEnvIds = Array.from(replaced);
+        }
+      } else {
+        updateAiKeyTelemetry(record.id, isVault, 'error', resRepair.message);
+      }
+      repaired.push({
+        id: record.id,
+        label: record.label,
+        ok: resRepair.ok,
+        model: resRepair.workingModel,
+        message: resRepair.message,
+      });
+    }
+
+    await persistVaultState().catch(() => {});
+    return res.json({
+      ...buildVaultPublicState(),
+      repairSummary: {
+        total: repaired.length,
+        fixedCount: repaired.filter((r) => r.ok).length,
+        failedCount: repaired.filter((r) => !r.ok).length,
+        results: repaired,
+      },
+    });
+  });
+
+  app.post('/api/admin/vault/ai-keys/:id/auto-repair', requireAdmin, async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const id = req.params.id;
+    const env = getEnvHints();
+    const all = [
+      ...vaultSecrets.aiKeys.map((record) => ({ record, isVault: true })),
+      ...buildCustomVarAiCandidates(vaultSecrets.customVariables || []).map((record) => ({
+        record,
+        isVault: false,
+      })),
+      ...buildEnvAiCandidates(env).map((record) => ({ record, isVault: false })),
+    ];
+    const target = all.find((x) => x.record.id === id);
+    if (!target) {
+      return res.status(404).json({ error: 'المفتاح غير موجود.' });
+    }
+
+    const resRepair = await findBestWorkingModelForRecord(target.record);
+    if (resRepair.ok && resRepair.workingModel) {
+      if (target.isVault) {
+        vaultSecrets.aiKeys = vaultSecrets.aiKeys.map((k) =>
+          k.id === target.record.id
+            ? {
+                ...k,
+                model: resRepair.workingModel,
+                lastStatus: 'healthy',
+                lastError: undefined,
+                lastCheckedAt: Date.now(),
+              }
+            : k,
+        );
+      } else {
+        const promoted: VaultAiKeyRecord = {
+          ...target.record,
+          id: createVaultId('key'),
+          label: target.record.label.replace(' (Secrets)', '').replace(' (Variables)', ''),
+          model: resRepair.workingModel,
+          priority: 1,
+          lastStatus: 'healthy',
+          lastError: undefined,
+          lastCheckedAt: Date.now(),
+        };
+        vaultSecrets.aiKeys.unshift(promoted);
+        const replaced = new Set(vaultSecrets.replacedEnvIds || []);
+        replaced.add(target.record.id);
+        vaultSecrets.replacedEnvIds = Array.from(replaced);
+      }
+      await persistVaultState().catch(() => {});
+    } else {
+      updateAiKeyTelemetry(target.record.id, target.isVault, 'error', resRepair.message);
+    }
+
+    return res.json({
+      ...buildVaultPublicState(),
+      repairResult: resRepair,
+    });
+  });
+
   app.patch('/api/admin/vault/ai-keys/:id', requireAdmin, async (req: Request, res: Response) => {
     try {
       const id = req.params.id;
@@ -1180,13 +1477,17 @@ async function startServer() {
       };
 
       const envMatch = buildEnvAiCandidates(getEnvHints()).find((k) => k.id === id);
+      const customVarMatch = buildCustomVarAiCandidates(vaultSecrets.customVariables || []).find(
+        (k) => k.id === id,
+      );
       const idx = vaultSecrets.aiKeys.findIndex((k) => k.id === id);
+      const externalMatch = envMatch || customVarMatch;
 
-      if (idx === -1 && !envMatch) {
+      if (idx === -1 && !externalMatch) {
         return res.status(404).json({ error: 'المفتاح غير موجود في الخزنة.' });
       }
 
-      const prev = idx !== -1 ? vaultSecrets.aiKeys[idx] : envMatch!;
+      const prev = idx !== -1 ? vaultSecrets.aiKeys[idx] : externalMatch!;
       const nextProvider =
         provider && ['gemini', 'groq', 'openai_compatible'].includes(provider)
           ? provider
@@ -1243,7 +1544,7 @@ async function startServer() {
       };
 
       let testResult:
-        | { ok: boolean; status: string; latencyMs: number; error?: string }
+        | { ok: boolean; status: string; latencyMs: number; error?: string; suggestedModel?: string }
         | undefined;
       if (secretChanged || idx === -1) {
         const check = await testAiKeyReachability(updated);
@@ -1255,6 +1556,7 @@ async function startServer() {
           status: check.status,
           latencyMs: check.latencyMs,
           error: check.ok ? undefined : check.message,
+          suggestedModel: check.suggestedModel,
         };
       }
 
@@ -1262,9 +1564,17 @@ async function startServer() {
         vaultSecrets.aiKeys[idx] = updated;
       } else {
         vaultSecrets.aiKeys.push(updated);
-        const replaced = new Set(vaultSecrets.replacedEnvIds || []);
-        replaced.add(id);
-        vaultSecrets.replacedEnvIds = Array.from(replaced);
+        if (envMatch) {
+          const replaced = new Set(vaultSecrets.replacedEnvIds || []);
+          replaced.add(id);
+          vaultSecrets.replacedEnvIds = Array.from(replaced);
+        }
+        if (customVarMatch) {
+          const rawVarId = id.replace(/^var_/, '');
+          vaultSecrets.customVariables = (vaultSecrets.customVariables || []).filter(
+            (cv) => cv.id !== rawVarId,
+          );
+        }
       }
 
       await persistVaultState().catch(() => {});
@@ -1303,6 +1613,7 @@ async function startServer() {
           status: check.status,
           latencyMs: check.latencyMs,
           message: check.message,
+          suggestedModel: check.suggestedModel,
         };
       }),
     );
@@ -1351,6 +1662,7 @@ async function startServer() {
         status: check.status,
         latencyMs: check.latencyMs,
         error: check.ok ? undefined : check.message,
+        suggestedModel: check.suggestedModel,
       },
     });
   });
@@ -1956,19 +2268,19 @@ async function startServer() {
 
       const catalogContext =
         Array.isArray(catalog) && catalog.length > 0
-          ? `\n\nكتالوج المتجر الحالي (${catalog.length} منتجات):\n` +
+          ? `\n\nكتالوج المتجر الحالي (${catalog.length} منتجات) — ملاحظة هامة: ممنوع ذكر أي رقم مخزون للعميل؛ إذا كان المنتج متاحاً قل "الكمية محدودة":\n` +
             catalog
               .slice(0, 40)
               .map(
                 (p) =>
-                  `- ${p.name} (${p.category}) | السعر: ${p.price} | المخزون: ${p.stock} | الوصف: ${p.description}`,
+                  `- ${p.name} (${p.category}) | السعر: ${p.price} | التوفر: ${Number(p.stock) > 0 ? 'متوفر (الكمية محدودة)' : 'غير متوفر حالياً'} | الوصف: ${p.description}`,
               )
               .join('\n')
           : '';
 
       const defaultSystem =
         (systemPrompt?.trim() ||
-          'أنت المساعد الذكي لمتجر "عيسى علي · Eissa Aly". أسلوبك ذكي ومريح، بلهجة مصرية دافئة ومحبّة، ومليئة بروح التعاون والاهتمام الصادق، مع استخدام رموز تعبر عن الراحة والتعاون (🤍 🤝 🌿 ✨ ☕ 😊) بشكل لطيف ومتوازن.') +
+          'أنت المساعد الذكي لمتجر "عيسى علي · Eissa Aly". أسلوبك ذكي ومريح، بلهجة مصرية دافئة ومحبّة، ومليئة بروح التعاون والاهتمام الصادق، مع استخدام رموز تعبر عن الراحة والتعاون (🤍 🤝 🌿 ✨ ☕ 😊) بشكل لطيف ومتوازن. ممنوع تماماً ذكر أرقام أو عدد قطع المخزون؛ بدلاً من ذلك أخبر العميل أن الكمية محدودة.') +
         catalogContext;
 
       const out = await runChatAutoFailover({
@@ -1981,6 +2293,211 @@ async function startServer() {
       return res.json(out);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'حدث خطأ غير متوقع في المحادثة.';
+      if (isAiKeyRequiredError(err)) {
+        return res.status(503).json({ error: message, code: 'AI_KEY_REQUIRED', needKey: true });
+      }
+      return res.status(500).json({ error: message });
+    }
+  });
+
+  // Customer & Public Storefront File / Voice / Image Q&A Endpoint (grounded in store catalog)
+  app.post('/api/store/ask-with-file', async (req: Request, res: Response) => {
+    try {
+      const {
+        mediaBase64,
+        mimeType = '',
+        textContent,
+        fileName = 'file',
+        prompt = '',
+        provider = 'auto',
+        model,
+        catalog = [],
+      } = req.body as {
+        mediaBase64?: string;
+        mimeType?: string;
+        textContent?: string;
+        fileName?: string;
+        prompt?: string;
+        provider?: VaultAiProvider | 'auto';
+        model?: string;
+        catalog?: CatalogSummaryItem[];
+      };
+
+      if (!mediaBase64 && !textContent && !prompt.trim()) {
+        return res.status(400).json({ error: 'يرجى إرفاق ملف أو صورة أو كتابة سؤالك.' });
+      }
+
+      const catalogList = Array.isArray(catalog)
+        ? catalog
+            .slice(0, 60)
+            .map(
+              (p) =>
+                `ID="${p.id}" | الاسم: ${p.name} | التصنيف: ${p.category} | السعر: ${p.price} | التوفر: ${Number(p.stock) > 0 ? 'متوفر (الكمية محدودة)' : 'غير متوفر حالياً'} | الوصف: ${p.description}`,
+            )
+            .join('\n')
+        : '';
+
+      const systemPersona =
+        'أنت المساعد الذكي لخدمة عملاء متجر "عيسى علي · Eissa Aly". أجب بلهجة مصرية دافئة ومريحة ومحبّة للتعاون (🤍 🤝 🌿 ✨ 😊) وبوضوح تام اعتماداً على كتالوج المتجر والملف المرفق فقط. ممنوع ذكر أي رقم مخزون؛ أخبر العميل دائماً أن الكمية محدودة للمنتجات المتاحة.';
+
+      // Audio file: transcribe via Groq Whisper or Gemini, then answer against catalog
+      if (mediaBase64 && mimeType.startsWith('audio/')) {
+        const cleanAudio = stripDataUrlPrefix(mediaBase64);
+        let spokenText = '';
+        const replaced = vaultSecrets.replacedEnvIds || [];
+        const customVars = vaultSecrets.customVariables || [];
+        const groqCandidates = resolveOrderedAiKeys(
+          'groq',
+          vaultSecrets.aiKeys,
+          getEnvHints(),
+          replaced,
+          customVars,
+        );
+        if (groqCandidates.length > 0) {
+          const audioBuffer = Buffer.from(cleanAudio, 'base64');
+          const ext = mimeType.includes('mp4') ? 'm4a' : mimeType.includes('wav') ? 'wav' : 'webm';
+          for (const { record, isVault } of groqCandidates) {
+            const formData = new FormData();
+            formData.append('file', new Blob([audioBuffer], { type: mimeType }), `voice.${ext}`);
+            formData.append('model', 'whisper-large-v3-turbo');
+            const groqRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${record.apiKey}` },
+              body: formData,
+            }).catch(() => null);
+            if (groqRes && groqRes.ok) {
+              const gJson = (await groqRes.json()) as { text?: string };
+              spokenText = (gJson.text || '').trim();
+              updateAiKeyTelemetry(record.id, isVault, 'healthy');
+              break;
+            }
+          }
+        }
+        if (!spokenText) {
+          const data = await runGeminiWithFailover((client) =>
+            client.models.generateContent({
+              model: 'gemini-3.5-transcribe',
+              contents: {
+                parts: [
+                  { inlineData: { mimeType, data: cleanAudio } },
+                  { text: 'Transcribe this audio accurately in Arabic or English. Return only the spoken text.' },
+                ],
+              },
+            }),
+          );
+          spokenText = data.text?.trim() || '';
+        }
+
+        const out = await runChatAutoFailover({
+          preferredProvider: provider,
+          model,
+          messages: [
+            {
+              role: 'user',
+              text: `تفريغ الرسالة الصوتية المرفقة (${fileName}):\n"${spokenText}"\n${prompt.trim() ? `\nسؤال العميل الإضافي: ${prompt.trim()}` : ''}\n\nأجب العميل وساعده في منتجات المتجر.`,
+            },
+          ],
+          systemInstruction: `${systemPersona}${catalogList ? `\n\nكتالوج المتجر:\n${catalogList}` : ''}`,
+        });
+
+        return res.json({
+          reply: out.reply,
+          transcript: spokenText,
+          matchedIds: [],
+          providerUsed: out.providerUsed,
+          modelUsed: out.modelUsed,
+        });
+      }
+
+      // Text/CSV/JSON/MD file
+      if (textContent && !mediaBase64) {
+        const out = await runChatAutoFailover({
+          preferredProvider: provider,
+          model,
+          messages: [
+            {
+              role: 'user',
+              text: `أرفق العميل ملفاً باسم "${fileName}".\nمحتوى الملف:\n${textContent.slice(0, 18000)}\n\nطلب/سؤال العميل: ${prompt.trim() || 'اشرح محتوى هذا الملف وقارنه مع منتجات المتجر المتوفرة واذكر ما يتوفر منها.'}`,
+            },
+          ],
+          systemInstruction: `${systemPersona}${catalogList ? `\n\nكتالوج المتجر:\n${catalogList}` : ''}`,
+        });
+
+        return res.json({
+          reply: out.reply,
+          matchedIds: [],
+          providerUsed: out.providerUsed,
+          modelUsed: out.modelUsed,
+        });
+      }
+
+      // Image or binary document (e.g., PDF)
+      const isImage = Boolean(mediaBase64 && mimeType.startsWith('image/'));
+      if (isImage && mediaBase64) {
+        const cleanImage = stripDataUrlPrefix(mediaBase64);
+        const { parsed, providerUsed, modelUsed } = await runVisionJsonAutoFailover<{
+          reply?: string;
+          detectedItem?: string;
+          matchedIds?: string[];
+        }>({
+          images: [{ mimeType, base64: cleanImage }],
+          prompt: `العميل أرسل صورة (${fileName}) ومعها الطلب التالي: "${prompt.trim() || 'هل يوجد هذا المنتج أو ما يشبهه في المتجر؟ وما التفاصيل والأسعار؟'}"
+كتالوج المتجر الحالي:
+${catalogList || 'لا توجد منتجات مسجلة بعد.'}
+
+أجب بلهجة مصرية دافئة ومتعاونة في حقل reply، وأدرج فقط IDs المنتجات المطابقة حقاً في matchedIds (أو []).
+أعد JSON فقط بالحقول: reply (نص), detectedItem (نص), matchedIds (مصفوفة نصوص).`,
+          geminiSchema: {
+            type: Type.OBJECT,
+            properties: {
+              reply: { type: Type.STRING },
+              detectedItem: { type: Type.STRING },
+              matchedIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+            },
+          },
+        });
+
+        const validIds = new Set(catalog.map((p) => p.id));
+        const matchedIds = Array.isArray(parsed.matchedIds)
+          ? parsed.matchedIds.filter((id) => validIds.has(id))
+          : [];
+
+        return res.json({
+          reply: parsed.reply || 'تم فحص الصورة بنجاح.',
+          detectedItem: parsed.detectedItem || '',
+          matchedIds,
+          providerUsed,
+          modelUsed,
+        });
+      }
+
+      // PDF or other binary document -> try Gemini multimodal, fallback note
+      if (mediaBase64) {
+        const cleanDoc = stripDataUrlPrefix(mediaBase64);
+        const data = await runGeminiWithFailover((client) =>
+          client.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: {
+              parts: [
+                { inlineData: { mimeType: mimeType || 'application/pdf', data: cleanDoc } },
+                {
+                  text: `${systemPersona}\n${catalogList ? `كتالوج المتجر:\n${catalogList}\n` : ''}\nحلّل هذا الملف (${fileName}) وأجب عن طلب العميل: ${prompt.trim() || 'لخّص هذا الملف وقارنه مع منتجات المتجر.'}`,
+                },
+              ],
+            },
+          }),
+        );
+        return res.json({
+          reply: data.text?.trim() || 'تمت قراءة الملف بنجاح.',
+          matchedIds: [],
+          providerUsed: 'Gemini',
+          modelUsed: 'gemini-4-hydrogen',
+        });
+      }
+
+      return res.status(400).json({ error: 'تعذر معالجة نوع الملف المرسل.' });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'تعذر تحليل الملف المرفق.';
       if (isAiKeyRequiredError(err)) {
         return res.status(503).json({ error: message, code: 'AI_KEY_REQUIRED', needKey: true });
       }
@@ -2317,7 +2834,7 @@ ${prompt ? `\nملاحظة التاجر: ${prompt}\n` : ''}
         .slice(0, 60)
         .map(
           (p) =>
-            `ID="${p.id}" | الاسم: ${p.name} | التصنيف: ${p.category} | السعر: ${p.price} | الوصف: ${p.description}`,
+            `ID="${p.id}" | الاسم: ${p.name} | التصنيف: ${p.category} | السعر: ${p.price} | التوفر: ${Number(p.stock) > 0 ? 'متوفر (الكمية محدودة)' : 'غير متوفر حالياً'} | الوصف: ${p.description}`,
         )
         .join('\n');
 
@@ -2395,7 +2912,7 @@ ${catalogList}
             .slice(0, 50)
             .map(
               (p) =>
-                `- ${p.name} | التصنيف: ${p.category} | السعر: ${p.price} ${params.currency} | المتوفر: ${p.stock} قطعة | ${p.description}`,
+                `- ${p.name} | التصنيف: ${p.category} | السعر: ${p.price} ${params.currency} | التوفر: ${Number(p.stock) > 0 ? 'متوفر (الكمية محدودة)' : 'غير متوفر حالياً'} | ${p.description}`,
             )
             .join('\n')
         : 'المتجر قيد التجهيز حالياً ولا توجد منتجات مدرجة.';

@@ -16,6 +16,7 @@ import {
   type VaultEnvHints,
   type VaultSecretsPayload,
   type VaultVariableCategory,
+  FREE_AI_MODELS_CATALOG,
   applyBulkVaultImport,
   buildAdminVaultRevealPayload,
   buildCustomVarAiCandidates,
@@ -32,13 +33,17 @@ import {
   encryptVaultPayload,
   extractCleanJsonFromAiText,
   fetchProductsFromSupabase,
+  findBestWorkingModelForRecord,
+  formatCleanAiErrorReason,
   getAllDatabasesOrdered,
+  getFallbackChatModelsForRecord,
   getMasterKeyMaterial,
   inferVisionModelsForRecord,
   isValidMetaNumericId,
   loadEncryptedVaultFromSupabase,
   mergeDynamicEnvIntoHints,
   pickWritableSupabaseDatabases,
+  probeFreeModelsCatalog,
   resolveAllAiCandidatesOrdered,
   resolveEffectiveMetaChannels,
   resolveOrderedAiKeys,
@@ -219,11 +224,11 @@ async function persistVaultState(env: Env): Promise<VaultDbSyncStatus> {
 
 async function ensureVaultHydrated(env: Env, force = false): Promise<void> {
   if (vaultHydratedOnce && !force) return;
-  vaultHydratedOnce = true;
   const dbs = getAllTrackedDatabases(env);
   if (dbs.length === 0) return;
   const remote = await loadEncryptedVaultFromSupabase(dbs);
   if (!remote) return;
+  vaultHydratedOnce = true;
   if (remote.tableMissing) {
     dbSyncStatus = {
       synced: false,
@@ -634,6 +639,7 @@ async function runChatAutoFailover(params: {
     params.preferredProvider,
     vaultSecrets,
     getEnvHints(params.env),
+    ephemeralKeyTelemetry,
   );
   if (candidates.length === 0) {
     throw createAiKeyRequiredError(
@@ -642,6 +648,8 @@ async function runChatAutoFailover(params: {
   }
 
   let lastErr = 'تعذر الاتصال بمفاتيح الذكاء الاصطناعي المتاحة.';
+  const failureSummaries: string[] = [];
+
   for (const { record, isVault } of candidates) {
     if (record.provider === 'gemini') {
       try {
@@ -661,47 +669,63 @@ async function runChatAutoFailover(params: {
         const msg = err instanceof Error ? err.message : String(err);
         const status = (err as { status?: number })?.status;
         const isQuota = status === 429 || /429|quota|rate.?limit|resource.?exhausted/i.test(msg);
-        lastErr = msg;
-        updateAiKeyTelemetry(record.id, isVault, isQuota ? 'rate_limited' : 'error', msg);
+        lastErr = formatCleanAiErrorReason(msg, status);
+        updateAiKeyTelemetry(record.id, isVault, isQuota ? 'rate_limited' : 'error', lastErr);
+        failureSummaries.push(`${record.label}: ${lastErr}`);
       }
       continue;
     }
 
-    const targetModel =
-      record.provider === 'groq'
-        ? params.model === 'llama-3.1-8b-instant'
-          ? 'llama-3.1-8b-instant'
-          : record.model || 'llama-3.3-70b-versatile'
-        : params.model && params.preferredProvider === 'openai_compatible'
-          ? params.model
-          : record.model || 'gpt-4o-mini';
+    const modelsToTry = getFallbackChatModelsForRecord(record, params.model).slice(0, 6);
+    const base = record.provider === 'groq' ? 'groq' : record.baseUrl || '';
+    if (!base) continue;
 
-    const out = await callOpenAiCompatibleChat(
-      record.apiKey,
-      record.provider === 'groq' ? 'groq' : record.baseUrl || '',
-      targetModel,
-      [
-        { role: 'system', content: params.systemInstruction },
-        ...params.messages.map((m) => ({ role: m.role, content: m.text })),
-      ],
-    );
+    let keyErr = '';
+    let keyStatus: number | undefined;
+    let keyAuthFailed = false;
+    let keyRateLimited = false;
 
-    if (out.ok && out.reply) {
-      updateAiKeyTelemetry(record.id, isVault, 'healthy');
-      return { reply: out.reply, providerUsed: record.label, modelUsed: targetModel };
+    for (const targetModel of modelsToTry) {
+      const out = await callOpenAiCompatibleChat(
+        record.apiKey,
+        base,
+        targetModel,
+        [
+          { role: 'system', content: params.systemInstruction },
+          ...params.messages.map((m) => ({ role: m.role, content: m.text })),
+        ],
+      );
+
+      if (out.ok && out.reply) {
+        updateAiKeyTelemetry(record.id, isVault, 'healthy');
+        return { reply: out.reply, providerUsed: record.label, modelUsed: targetModel };
+      }
+
+      keyStatus = out.status;
+      keyErr = out.error || lastErr;
+      lastErr = formatCleanAiErrorReason(keyErr, out.status);
+      if (out.status === 401 || out.status === 403) {
+        keyAuthFailed = true;
+        break;
+      }
+      if (out.status === 429) {
+        keyRateLimited = true;
+      }
     }
 
-    lastErr = out.error || lastErr;
+    const cleanReason = formatCleanAiErrorReason(keyErr || lastErr, keyStatus);
     updateAiKeyTelemetry(
       record.id,
       isVault,
-      out.status === 429 ? 'rate_limited' : 'error',
-      lastErr,
+      keyRateLimited && !keyAuthFailed ? 'rate_limited' : 'error',
+      cleanReason,
     );
+    failureSummaries.push(`${record.label}: ${cleanReason}`);
   }
 
+  const detailText = failureSummaries.length > 0 ? failureSummaries.join(' | ') : lastErr;
   throw createAiKeyRequiredError(
-    `لم ينجح أي من المفاتيح المفحوصة (${candidates.length}). آخر رد: ${lastErr}`,
+    `لم ينجح أي من المفاتيح المفحوصة (${candidates.length}): ${detailText}`,
   );
 }
 
@@ -719,7 +743,12 @@ async function runVisionJsonAutoFailover<T = Record<string, unknown>>(params: {
   geminiSchema?: Record<string, unknown>;
   maxTokens?: number;
 }): Promise<{ parsed: T; providerUsed: string; modelUsed: string }> {
-  const candidates = resolveAllAiCandidatesOrdered('auto', vaultSecrets, getEnvHints(params.env));
+  const candidates = resolveAllAiCandidatesOrdered(
+    'auto',
+    vaultSecrets,
+    getEnvHints(params.env),
+    ephemeralKeyTelemetry,
+  );
   if (candidates.length === 0) {
     throw createAiKeyRequiredError(
       'لم يتم العثور على مفتاح AI لتحليل الصور أو الملفات. أضف أي مفتاح AI مجاني (مثل Groq أو OpenRouter أو Mistral أو SambaNova) وسيستكمل التحليل تلقائياً.',
@@ -727,6 +756,7 @@ async function runVisionJsonAutoFailover<T = Record<string, unknown>>(params: {
   }
 
   let lastErr = 'لم تنجح أي من المفاتيح الحالية في معالجة الطلب.';
+  const failureSummaries: string[] = [];
   let triedVisionCapable = false;
 
   for (const { record, isVault } of candidates) {
@@ -758,8 +788,9 @@ async function runVisionJsonAutoFailover<T = Record<string, unknown>>(params: {
         const msg = err instanceof Error ? err.message : String(err);
         const status = (err as { status?: number })?.status;
         const isQuota = status === 429 || /429|quota|rate.?limit|resource.?exhausted/i.test(msg);
-        lastErr = msg;
-        updateAiKeyTelemetry(record.id, isVault, isQuota ? 'rate_limited' : 'error', msg);
+        lastErr = formatCleanAiErrorReason(msg, status);
+        updateAiKeyTelemetry(record.id, isVault, isQuota ? 'rate_limited' : 'error', lastErr);
+        failureSummaries.push(`${record.label}: ${lastErr}`);
       }
       continue;
     }
@@ -791,6 +822,9 @@ async function runVisionJsonAutoFailover<T = Record<string, unknown>>(params: {
       (params.systemInstruction ? `${params.systemInstruction}\n` : '') +
       'أعد الرد بصيغة كائن JSON صالح فقط بدون أي علامات markdown أو شروحات خارجية.';
 
+    let providerErr = '';
+    let providerStatus: number | undefined;
+
     for (const modelName of modelsToTry.slice(0, 2)) {
       const out = await callOpenAiCompatibleChat(
         record.apiKey,
@@ -809,27 +843,35 @@ async function runVisionJsonAutoFailover<T = Record<string, unknown>>(params: {
           updateAiKeyTelemetry(record.id, isVault, 'healthy');
           return { parsed, providerUsed: record.label, modelUsed: modelName };
         } catch {
-          lastErr = 'أرجع المزود رداً غير مطابق لصيغة JSON.';
+          providerErr = 'أرجع المزود رداً غير مطابق لصيغة JSON.';
         }
       } else {
-        lastErr = out.error || lastErr;
+        providerStatus = out.status;
+        providerErr = out.error || lastErr;
         if (out.status === 401 || out.status === 403 || out.status === 429) {
-          updateAiKeyTelemetry(
-            record.id,
-            isVault,
-            out.status === 429 ? 'rate_limited' : 'error',
-            lastErr,
-          );
           break;
         }
       }
     }
+
+    if (providerErr) {
+      const cleanReason = formatCleanAiErrorReason(providerErr, providerStatus);
+      lastErr = cleanReason;
+      updateAiKeyTelemetry(
+        record.id,
+        isVault,
+        providerStatus === 429 ? 'rate_limited' : 'error',
+        cleanReason,
+      );
+      failureSummaries.push(`${record.label}: ${cleanReason}`);
+    }
   }
 
+  const summary = failureSummaries.length > 0 ? failureSummaries.join(' | ') : lastErr;
   throw createAiKeyRequiredError(
     !triedVisionCapable && params.images.length > 0
       ? 'المفاتيح الحالية لا تدعم تحليل الصور. أضف مفتاحاً مجانياً يدعم الرؤية مثل Groq أو OpenRouter (:free) أو SambaNova أو Mistral.'
-      : `تعذر إكمال التحليل عبر المفاتيح المتاحة (${candidates.length}). أضف مفتاحاً شغالاً أو افحص المفاتيح. (${lastErr})`,
+      : `تعذر إكمال التحليل عبر المفاتيح المتاحة (${candidates.length}): ${summary}`,
   );
 }
 
@@ -973,7 +1015,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     const hasCustomAi =
       resolveOrderedAiKeys('openai_compatible', vaultSecrets.aiKeys, hints, replaced, customVars)
         .length > 0;
-    const allAi = resolveAllAiCandidatesOrdered('auto', vaultSecrets, hints);
+    const allAi = resolveAllAiCandidatesOrdered('auto', vaultSecrets, hints, ephemeralKeyTelemetry);
     const hasSupabase = getAllTrackedDatabases(env).length > 0;
 
     const metaEff = resolveEffectiveMetaChannels(vaultSecrets.metaChannels, hints);
@@ -984,7 +1026,9 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       openaiCompatibleConfigured: hasCustomAi,
       anyAiConfigured: allAi.length > 0,
       availableKeyCount: allAi.length,
-      workingProviders: Array.from(new Set(allAi.map((c) => c.record.label))).slice(0, 8),
+      workingProviders: Array.from(
+        new Set(allAi.filter((c) => c.record.lastStatus !== 'error').map((c) => c.record.label)),
+      ).slice(0, 8),
       supabaseConfigured: hasSupabase,
       whatsappWebhookConfigured: Boolean(
         metaEff.whatsappAccessToken && metaEff.whatsappPhoneNumberId,
@@ -997,11 +1041,21 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
           tts: 'gemini-3.8-flash-lite-tts',
         },
         groq: {
-          chat: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'],
+          chat: FREE_AI_MODELS_CATALOG.filter((m) => m.providerId === 'groq' && m.kind !== 'audio').map(
+            (m) => m.id,
+          ),
           transcribe: 'whisper-large-v3-turbo',
         },
       },
     });
+  }
+
+  if (pathname === '/api/free-models' && method === 'GET') {
+    const report = await probeFreeModelsCatalog(vaultSecrets, hints, {
+      probeLive: false,
+      ephemeralTelemetry: ephemeralKeyTelemetry,
+    });
+    return json(report);
   }
 
   if (pathname === '/api/admin/status' && method === 'GET') {
@@ -1179,20 +1233,10 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     }
   }
 
-  if (pathname === '/api/admin/vault/export-bundle' && method === 'POST') {
+  if (pathname === '/api/admin/vault/export-bundle' && (method === 'GET' || method === 'POST')) {
     const unauthorized = await requireAdmin(request, env);
     if (unauthorized) return unauthorized;
     try {
-      const { password } = (await request.json().catch(() => ({}))) as { password?: string };
-      if (typeof password !== 'string' || !password || !(await verifyAdminPassword(password, env))) {
-        return json(
-          {
-            code: 'WRONG_UNLOCK_PASSWORD',
-            error: 'يرجى إدخال كلمة مرور الأدمن الصحيحة لتأكيد تنزيل ملف التوكينات الكامل.',
-          },
-          403,
-        );
-      }
       const bundle = buildVaultFullExportBundle(vaultSecrets, hints);
       const master = getMasterKeyMaterial(hints, getWorkerSessionMaterial(env));
       const encryptedBlob = await encryptVaultPayload(vaultSecrets, master);
@@ -1207,6 +1251,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       return json(
         { error: err instanceof Error ? err.message : 'تعذر تجهيز ملف التوكينات الكامل.' },
         500,
+        { 'Cache-Control': 'no-store' },
       );
     }
   }
@@ -1308,6 +1353,219 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     }
   }
 
+  if (pathname === '/api/admin/vault/free-models' && method === 'GET') {
+    const unauthorized = await requireAdmin(request, env);
+    if (unauthorized) return unauthorized;
+    const report = await probeFreeModelsCatalog(vaultSecrets, hints, { probeLive: false });
+    return json(report, 200, { 'Cache-Control': 'no-store' });
+  }
+
+  if (pathname === '/api/admin/vault/free-models/probe' && method === 'POST') {
+    const unauthorized = await requireAdmin(request, env);
+    if (unauthorized) return unauthorized;
+    const { providerId } = (await request.json().catch(() => ({}))) as { providerId?: string };
+    const report = await probeFreeModelsCatalog(vaultSecrets, hints, {
+      providerId: typeof providerId === 'string' && providerId.trim() ? providerId.trim() : undefined,
+      probeLive: true,
+    });
+
+    for (const pSummary of report.providers) {
+      if (!pSummary.hasKey || !pSummary.activeKeyId) continue;
+      const isVault = vaultSecrets.aiKeys.some((k) => k.id === pSummary.activeKeyId);
+      const anyWorking = pSummary.models.some((m) => m.status === 'working');
+      const currentProbe = pSummary.models.find((m) => m.isActiveOnKey);
+      if (anyWorking) {
+        updateAiKeyTelemetry(pSummary.activeKeyId, isVault, 'healthy');
+      } else if (
+        currentProbe &&
+        currentProbe.status !== 'untested' &&
+        currentProbe.status !== 'no_key'
+      ) {
+        updateAiKeyTelemetry(
+          pSummary.activeKeyId,
+          isVault,
+          currentProbe.status === 'rate_limited' ? 'rate_limited' : 'error',
+          currentProbe.error,
+        );
+      }
+    }
+
+    return json(
+      {
+        ...report,
+        vaultState: buildVaultPublicState(env),
+      },
+      200,
+      { 'Cache-Control': 'no-store' },
+    );
+  }
+
+  if (pathname === '/api/admin/vault/system-override' && method === 'POST') {
+    const unauthorized = await requireAdmin(request, env);
+    if (unauthorized) return unauthorized;
+    try {
+      const { key, value, model, baseUrl } = (await request.json().catch(() => ({}))) as {
+        key?: string;
+        value?: string;
+        model?: string;
+        baseUrl?: string;
+      };
+      const upperKey = sanitizeCustomVarName(key || '').toUpperCase();
+      const cleanValue = typeof value === 'string' ? value.trim() : '';
+      if (!upperKey) {
+        return json({ error: 'اسم المتغير غير صالح.' }, 400, { 'Cache-Control': 'no-store' });
+      }
+      if (!cleanValue || cleanValue.length < 2) {
+        return json({ error: 'يرجى إدخال القيمة الجديدة للمتغير أو التوكين.' }, 400, {
+          'Cache-Control': 'no-store',
+        });
+      }
+      if (upperKey === 'ADMIN_PASSWORD' || upperKey === 'VAULT_MASTER_KEY' || upperKey === 'SESSION_SECRET') {
+        return json(
+          { error: 'أسرار الجلسة والتشفير الأساسية تُدار من إعدادات الخادم ولا تُستبدل عبر الخزنة.' },
+          400,
+          { 'Cache-Control': 'no-store' },
+        );
+      }
+
+      const entries: Array<{ key: string; value: string; label?: string }> = [
+        { key: upperKey, value: cleanValue },
+      ];
+      if (upperKey === 'OPENAI_COMPATIBLE_API_KEY' && baseUrl && baseUrl.trim()) {
+        entries.push({ key: 'OPENAI_COMPATIBLE_BASE_URL', value: baseUrl.trim() });
+      }
+
+      const aiEnvToVaultId = `env_${upperKey.toLowerCase()}`;
+      const existingEnvAi = buildEnvAiCandidates(hints).find((k) => k.id === aiEnvToVaultId);
+      if (existingEnvAi) {
+        const cleanBase =
+          existingEnvAi.provider === 'openai_compatible'
+            ? validateCustomAiBaseUrl(baseUrl || existingEnvAi.baseUrl || '')
+            : undefined;
+        const rec: VaultAiKeyRecord = {
+          ...existingEnvAi,
+          id: createVaultId('aikey'),
+          label: existingEnvAi.label.replace(' (Secrets)', '').replace(' (Variables)', ''),
+          apiKey: cleanValue,
+          baseUrl: cleanBase,
+          model: (model || existingEnvAi.model || '').trim() || existingEnvAi.model,
+          priority: 1,
+          enabled: true,
+        };
+        const check = await testAiKeyReachability(rec);
+        rec.lastStatus = check.status;
+        rec.lastCheckedAt = Date.now();
+        rec.lastError = check.ok ? undefined : check.message;
+        if (check.suggestedModel && !model) rec.model = check.suggestedModel;
+
+        vaultSecrets.aiKeys = [
+          rec,
+          ...vaultSecrets.aiKeys.filter((k) => k.apiKey.trim() !== cleanValue),
+        ];
+        const replaced = new Set(vaultSecrets.replacedEnvIds || []);
+        replaced.add(aiEnvToVaultId);
+        vaultSecrets.replacedEnvIds = Array.from(replaced);
+        await persistVaultState(env).catch(() => {});
+        return json(
+          {
+            ...buildVaultPublicState(env),
+            repairedKey: upperKey,
+            testResult: check,
+          },
+          200,
+          { 'Cache-Control': 'no-store' },
+        );
+      }
+
+      const applied = applyBulkVaultImport(vaultSecrets, { entries });
+      vaultSecrets = applied.nextVault;
+      await persistVaultState(env).catch(() => {});
+      return json(
+        {
+          ...buildVaultPublicState(env),
+          repairedKey: upperKey,
+        },
+        200,
+        { 'Cache-Control': 'no-store' },
+      );
+    } catch (err) {
+      return json(
+        { error: err instanceof Error ? err.message : 'تعذر تعديل المتغير في الخزنة.' },
+        400,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+  }
+
+  if (pathname === '/api/admin/vault/ai-keys/auto-repair-all' && method === 'POST') {
+    const unauthorized = await requireAdmin(request, env);
+    if (unauthorized) return unauthorized;
+    const candidates = resolveAllAiCandidatesOrdered('auto', vaultSecrets, hints);
+    const repaired: Array<{ id: string; label: string; ok: boolean; model?: string; message: string }> =
+      [];
+
+    for (const { record, isVault } of candidates) {
+      const resRepair = await findBestWorkingModelForRecord(record);
+      if (resRepair.ok && resRepair.workingModel) {
+        if (isVault) {
+          vaultSecrets.aiKeys = vaultSecrets.aiKeys.map((k) =>
+            k.id === record.id
+              ? {
+                  ...k,
+                  model: resRepair.workingModel,
+                  lastStatus: 'healthy',
+                  lastError: undefined,
+                  lastCheckedAt: Date.now(),
+                }
+              : k,
+          );
+        } else {
+          const promoted: VaultAiKeyRecord = {
+            ...record,
+            id: createVaultId('aikey'),
+            label: record.label.replace(' (Secrets)', '').replace(' (Variables)', ''),
+            model: resRepair.workingModel,
+            priority: 1,
+            lastStatus: 'healthy',
+            lastError: undefined,
+            lastCheckedAt: Date.now(),
+          };
+          vaultSecrets.aiKeys = [
+            promoted,
+            ...vaultSecrets.aiKeys.filter((k) => k.id !== promoted.id && k.apiKey !== promoted.apiKey),
+          ];
+          const replaced = new Set(vaultSecrets.replacedEnvIds || []);
+          replaced.add(record.id);
+          vaultSecrets.replacedEnvIds = Array.from(replaced);
+        }
+      } else {
+        updateAiKeyTelemetry(record.id, isVault, 'error', resRepair.message);
+      }
+      repaired.push({
+        id: record.id,
+        label: record.label,
+        ok: resRepair.ok,
+        model: resRepair.workingModel,
+        message: resRepair.message,
+      });
+    }
+
+    await persistVaultState(env).catch(() => {});
+    return json(
+      {
+        ...buildVaultPublicState(env),
+        repairSummary: {
+          total: repaired.length,
+          fixedCount: repaired.filter((r) => r.ok).length,
+          failedCount: repaired.filter((r) => !r.ok).length,
+          results: repaired,
+        },
+      },
+      200,
+      { 'Cache-Control': 'no-store' },
+    );
+  }
+
   if (pathname === '/api/admin/vault/ai-keys/scan-all' && method === 'POST') {
     const unauthorized = await requireAdmin(request, env);
     if (unauthorized) return unauthorized;
@@ -1329,6 +1587,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
           status: check.status,
           latencyMs: check.latencyMs,
           message: check.message,
+          suggestedModel: check.suggestedModel,
         };
       }),
     );
@@ -1350,12 +1609,73 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     );
   }
 
-  const aiKeyActionMatch = pathname.match(/^\/api\/admin\/vault\/ai-keys\/([^/]+)(\/test)?$/);
+  const aiKeyActionMatch = pathname.match(
+    /^\/api\/admin\/vault\/ai-keys\/([^/]+)(\/test|\/auto-repair)?$/,
+  );
   if (aiKeyActionMatch) {
     const unauthorized = await requireAdmin(request, env);
     if (unauthorized) return unauthorized;
     const keyId = decodeURIComponent(aiKeyActionMatch[1]);
-    const isTest = Boolean(aiKeyActionMatch[2]);
+    const suffix = aiKeyActionMatch[2] || '';
+    const isTest = suffix === '/test';
+    const isAutoRepair = suffix === '/auto-repair';
+
+    if (isAutoRepair && method === 'POST') {
+      const all = [
+        ...vaultSecrets.aiKeys.map((record) => ({ record, isVault: true })),
+        ...buildCustomVarAiCandidates(vaultSecrets.customVariables || []).map((record) => ({
+          record,
+          isVault: false,
+        })),
+        ...buildEnvAiCandidates(hints).map((record) => ({ record, isVault: false })),
+      ];
+      const target = all.find((x) => x.record.id === keyId);
+      if (!target) {
+        return json({ error: 'المفتاح غير موجود.' }, 404, { 'Cache-Control': 'no-store' });
+      }
+      const resRepair = await findBestWorkingModelForRecord(target.record);
+      if (resRepair.ok && resRepair.workingModel) {
+        if (target.isVault) {
+          vaultSecrets.aiKeys = vaultSecrets.aiKeys.map((k) =>
+            k.id === target.record.id
+              ? {
+                  ...k,
+                  model: resRepair.workingModel,
+                  lastStatus: 'healthy',
+                  lastError: undefined,
+                  lastCheckedAt: Date.now(),
+                }
+              : k,
+          );
+        } else {
+          const promoted: VaultAiKeyRecord = {
+            ...target.record,
+            id: createVaultId('aikey'),
+            label: target.record.label.replace(' (Secrets)', '').replace(' (Variables)', ''),
+            model: resRepair.workingModel,
+            priority: 1,
+            lastStatus: 'healthy',
+            lastError: undefined,
+            lastCheckedAt: Date.now(),
+          };
+          vaultSecrets.aiKeys = [promoted, ...vaultSecrets.aiKeys];
+          const replaced = new Set(vaultSecrets.replacedEnvIds || []);
+          replaced.add(target.record.id);
+          vaultSecrets.replacedEnvIds = Array.from(replaced);
+        }
+        await persistVaultState(env).catch(() => {});
+      } else {
+        updateAiKeyTelemetry(target.record.id, target.isVault, 'error', resRepair.message);
+      }
+      return json(
+        {
+          ...buildVaultPublicState(env),
+          repairResult: resRepair,
+        },
+        200,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
 
     if (isTest && method === 'POST') {
       const replaced = vaultSecrets.replacedEnvIds || [];
@@ -1385,11 +1705,12 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
           status: check.status,
           latencyMs: check.latencyMs,
           error: check.ok ? undefined : check.message,
+          suggestedModel: check.suggestedModel,
         },
       });
     }
 
-    if (!isTest && method === 'PATCH') {
+    if (!suffix && method === 'PATCH') {
       try {
         const { enabled, priority, label, model, apiKey, baseUrl, provider, extraFields } =
           (await request.json().catch(() => ({}))) as {
@@ -1404,12 +1725,16 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
           };
 
         const envMatch = buildEnvAiCandidates(hints).find((k) => k.id === keyId);
+        const customVarMatch = buildCustomVarAiCandidates(vaultSecrets.customVariables || []).find(
+          (k) => k.id === keyId,
+        );
         const idx = vaultSecrets.aiKeys.findIndex((k) => k.id === keyId);
-        if (idx === -1 && !envMatch) {
+        const externalMatch = envMatch || customVarMatch;
+        if (idx === -1 && !externalMatch) {
           return json({ error: 'المفتاح غير موجود في الخزنة.' }, 404);
         }
 
-        const prev = idx !== -1 ? vaultSecrets.aiKeys[idx] : envMatch!;
+        const prev = idx !== -1 ? vaultSecrets.aiKeys[idx] : externalMatch!;
         const nextProvider =
           provider && ['gemini', 'groq', 'openai_compatible'].includes(provider)
             ? provider
@@ -1435,7 +1760,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
           Boolean(trimmedNewKey) ||
           nextBaseUrl !== prev.baseUrl ||
           nextProvider !== prev.provider ||
-          (typeof model === 'string' && model.trim() !== (prev.model || ''));
+          (typeof model === 'string' && Boolean(model.trim()) && model.trim() !== (prev.model || ''));
 
         let nextExtraFields = prev.extraFields;
         if (Array.isArray(extraFields)) {
@@ -1466,7 +1791,13 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
         };
 
         let testResult:
-          | { ok: boolean; status: string; latencyMs: number; error?: string }
+          | {
+              ok: boolean;
+              status: string;
+              latencyMs: number;
+              error?: string;
+              suggestedModel?: string;
+            }
           | undefined;
         if (secretChanged || idx === -1) {
           const check = await testAiKeyReachability(updated);
@@ -1478,6 +1809,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
             status: check.status,
             latencyMs: check.latencyMs,
             error: check.ok ? undefined : check.message,
+            suggestedModel: check.suggestedModel,
           };
         }
 
@@ -1485,9 +1817,17 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
           vaultSecrets.aiKeys = vaultSecrets.aiKeys.map((k, i) => (i === idx ? updated : k));
         } else {
           vaultSecrets.aiKeys = [...vaultSecrets.aiKeys, updated];
-          const replaced = new Set(vaultSecrets.replacedEnvIds || []);
-          replaced.add(keyId);
-          vaultSecrets.replacedEnvIds = Array.from(replaced);
+          if (envMatch) {
+            const replaced = new Set(vaultSecrets.replacedEnvIds || []);
+            replaced.add(keyId);
+            vaultSecrets.replacedEnvIds = Array.from(replaced);
+          }
+          if (customVarMatch) {
+            const rawVarId = keyId.replace(/^var_/, '');
+            vaultSecrets.customVariables = (vaultSecrets.customVariables || []).filter(
+              (cv) => cv.id !== rawVarId,
+            );
+          }
         }
 
         await persistVaultState(env).catch(() => {});
@@ -1500,7 +1840,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       }
     }
 
-    if (!isTest && method === 'DELETE') {
+    if (!suffix && method === 'DELETE') {
       vaultSecrets.aiKeys = vaultSecrets.aiKeys.filter((k) => k.id !== keyId);
       await persistVaultState(env).catch(() => {});
       return json(buildVaultPublicState(env));
@@ -2164,19 +2504,19 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
 
       const catalogContext =
         Array.isArray(catalog) && catalog.length > 0
-          ? `\n\nكتالوج المتجر الحالي (${catalog.length} منتجات):\n` +
+          ? `\n\nكتالوج المتجر الحالي (${catalog.length} منتجات) — ملاحظة هامة: ممنوع ذكر أي رقم مخزون للعميل؛ إذا كان المنتج متاحاً قل "الكمية محدودة":\n` +
             catalog
               .slice(0, 40)
               .map(
                 (p) =>
-                  `- ${p.name} (${p.category}) | السعر: ${p.price} | المخزون: ${p.stock} | الوصف: ${p.description}`,
+                  `- ${p.name} (${p.category}) | السعر: ${p.price} | التوفر: ${Number(p.stock) > 0 ? 'متوفر (الكمية محدودة)' : 'غير متوفر حالياً'} | الوصف: ${p.description}`,
               )
               .join('\n')
           : '';
 
       const defaultSystem =
         (systemPrompt?.trim() ||
-          'أنت المساعد الذكي لمتجر "عيسى علي · Eissa Aly". أسلوبك ذكي ومريح، بلهجة مصرية دافئة ومحبّة، ومليئة بروح التعاون والاهتمام الصادق، مع استخدام رموز تعبر عن الراحة والتعاون (🤍 🤝 🌿 ✨ ☕ 😊) بشكل لطيف ومتوازن.') +
+          'أنت المساعد الذكي لمتجر "عيسى علي · Eissa Aly". أسلوبك ذكي ومريح، بلهجة مصرية دافئة ومحبّة، ومليئة بروح التعاون والاهتمام الصادق، مع استخدام رموز تعبر عن الراحة والتعاون (🤍 🤝 🌿 ✨ ☕ 😊) بشكل لطيف ومتوازن. ممنوع تماماً ذكر أرقام أو عدد قطع المخزون؛ بدلاً من ذلك أخبر العميل أن الكمية محدودة.') +
         catalogContext;
 
       const out = await runChatAutoFailover({
@@ -2189,6 +2529,210 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       return json(out);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'حدث خطأ غير متوقع في المحادثة.';
+      if (isAiKeyRequiredError(err)) {
+        return json({ error: message, code: 'AI_KEY_REQUIRED', needKey: true }, 503);
+      }
+      return json({ error: message }, 500);
+    }
+  }
+
+  if (pathname === '/api/store/ask-with-file' && method === 'POST') {
+    try {
+      const {
+        mediaBase64,
+        mimeType = '',
+        textContent,
+        fileName = 'file',
+        prompt = '',
+        provider = 'auto',
+        model,
+        catalog = [],
+      } = (await request.json().catch(() => ({}))) as {
+        mediaBase64?: string;
+        mimeType?: string;
+        textContent?: string;
+        fileName?: string;
+        prompt?: string;
+        provider?: VaultAiProvider | 'auto';
+        model?: string;
+        catalog?: CatalogSummaryItem[];
+      };
+
+      if (!mediaBase64 && !textContent && !prompt.trim()) {
+        return json({ error: 'يرجى إرفاق ملف أو صورة أو كتابة سؤالك.' }, 400);
+      }
+
+      const catalogList = Array.isArray(catalog)
+        ? catalog
+            .slice(0, 60)
+            .map(
+              (p) =>
+                `ID="${p.id}" | الاسم: ${p.name} | التصنيف: ${p.category} | السعر: ${p.price} | التوفر: ${Number(p.stock) > 0 ? 'متوفر (الكمية محدودة)' : 'غير متوفر حالياً'} | الوصف: ${p.description}`,
+            )
+            .join('\n')
+        : '';
+
+      const systemPersona =
+        'أنت المساعد الذكي لخدمة عملاء متجر "عيسى علي · Eissa Aly". أجب بلهجة مصرية دافئة ومريحة ومحبّة للتعاون (🤍 🤝 🌿 ✨ 😊) وبوضوح تام اعتماداً على كتالوج المتجر والملف المرفق فقط. ممنوع ذكر أي رقم مخزون؛ أخبر العميل دائماً أن الكمية محدودة للمنتجات المتاحة.';
+
+      if (mediaBase64 && mimeType.startsWith('audio/')) {
+        const cleanAudio = stripDataUrlPrefix(mediaBase64);
+        let spokenText = '';
+        const replaced = vaultSecrets.replacedEnvIds || [];
+        const customVars = vaultSecrets.customVariables || [];
+        const groqCandidates = resolveOrderedAiKeys(
+          'groq',
+          vaultSecrets.aiKeys,
+          hints,
+          replaced,
+          customVars,
+        );
+        if (groqCandidates.length > 0) {
+          const audioBytes = base64ToBytes(cleanAudio);
+          const ext = mimeType.includes('mp4') ? 'm4a' : mimeType.includes('wav') ? 'wav' : 'webm';
+          for (const { record, isVault } of groqCandidates) {
+            const formData = new FormData();
+            formData.append('file', new Blob([audioBytes], { type: mimeType }), `voice.${ext}`);
+            formData.append('model', 'whisper-large-v3-turbo');
+            const groqRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${record.apiKey}` },
+              body: formData,
+            }).catch(() => null);
+            if (groqRes && groqRes.ok) {
+              const gJson = (await groqRes.json()) as { text?: string };
+              spokenText = (gJson.text || '').trim();
+              updateAiKeyTelemetry(record.id, isVault, 'healthy');
+              break;
+            }
+          }
+        }
+        if (!spokenText) {
+          const data = await runGeminiWithFailover(env, 'gemini-3.5-transcribe', {
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  { inlineData: { mimeType, data: cleanAudio } },
+                  {
+                    text: 'Transcribe this audio accurately in Arabic or English. Return only the spoken text.',
+                  },
+                ],
+              },
+            ],
+          });
+          spokenText = extractGeminiText(data);
+        }
+
+        const out = await runChatAutoFailover({
+          env,
+          preferredProvider: provider,
+          model,
+          messages: [
+            {
+              role: 'user',
+              text: `تفريغ الرسالة الصوتية المرفقة (${fileName}):\n"${spokenText}"\n${prompt.trim() ? `\nسؤال العميل الإضافي: ${prompt.trim()}` : ''}\n\nأجب العميل وساعده في منتجات المتجر.`,
+            },
+          ],
+          systemInstruction: `${systemPersona}${catalogList ? `\n\nكتالوج المتجر:\n${catalogList}` : ''}`,
+        });
+
+        return json({
+          reply: out.reply,
+          transcript: spokenText,
+          matchedIds: [],
+          providerUsed: out.providerUsed,
+          modelUsed: out.modelUsed,
+        });
+      }
+
+      if (textContent && !mediaBase64) {
+        const out = await runChatAutoFailover({
+          env,
+          preferredProvider: provider,
+          model,
+          messages: [
+            {
+              role: 'user',
+              text: `أرفق العميل ملفاً باسم "${fileName}".\nمحتوى الملف:\n${textContent.slice(0, 18000)}\n\nطلب/سؤال العميل: ${prompt.trim() || 'اشرح محتوى هذا الملف وقارنه مع منتجات المتجر المتوفرة واذكر ما يتوفر منها.'}`,
+            },
+          ],
+          systemInstruction: `${systemPersona}${catalogList ? `\n\nكتالوج المتجر:\n${catalogList}` : ''}`,
+        });
+
+        return json({
+          reply: out.reply,
+          matchedIds: [],
+          providerUsed: out.providerUsed,
+          modelUsed: out.modelUsed,
+        });
+      }
+
+      if (mediaBase64 && mimeType.startsWith('image/')) {
+        const cleanImage = stripDataUrlPrefix(mediaBase64);
+        const { parsed, providerUsed, modelUsed } = await runVisionJsonAutoFailover<{
+          reply?: string;
+          detectedItem?: string;
+          matchedIds?: string[];
+        }>({
+          env,
+          images: [{ mimeType, base64: cleanImage }],
+          prompt: `العميل أرسل صورة (${fileName}) ومعها الطلب التالي: "${prompt.trim() || 'هل يوجد هذا المنتج أو ما يشبهه في المتجر؟ وما التفاصيل والأسعار؟'}"
+كتالوج المتجر الحالي:
+${catalogList || 'لا توجد منتجات مسجلة بعد.'}
+
+أجب بلهجة مصرية دافئة ومتعاونة في حقل reply، وأدرج فقط IDs المنتجات المطابقة حقاً في matchedIds (أو []).
+أعد JSON فقط بالحقول: reply (نص), detectedItem (نص), matchedIds (مصفوفة نصوص).`,
+          geminiSchema: {
+            type: 'OBJECT',
+            properties: {
+              reply: { type: 'STRING' },
+              detectedItem: { type: 'STRING' },
+              matchedIds: { type: 'ARRAY', items: { type: 'STRING' } },
+            },
+          },
+        });
+
+        const validIds = new Set(catalog.map((p) => p.id));
+        const matchedIds = Array.isArray(parsed.matchedIds)
+          ? parsed.matchedIds.filter((id) => validIds.has(id))
+          : [];
+
+        return json({
+          reply: parsed.reply || 'تم فحص الصورة بنجاح.',
+          detectedItem: parsed.detectedItem || '',
+          matchedIds,
+          providerUsed,
+          modelUsed,
+        });
+      }
+
+      if (mediaBase64) {
+        const cleanDoc = stripDataUrlPrefix(mediaBase64);
+        const data = await runGeminiWithFailover(env, 'gemini-4-hydrogen', {
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                { inlineData: { mimeType: mimeType || 'application/pdf', data: cleanDoc } },
+                {
+                  text: `${systemPersona}\n${catalogList ? `كتالوج المتجر:\n${catalogList}\n` : ''}\nحلّل هذا الملف (${fileName}) وأجب عن طلب العميل: ${prompt.trim() || 'لخّص هذا الملف وقارنه مع منتجات المتجر.'}`,
+                },
+              ],
+            },
+          ],
+        });
+        return json({
+          reply: extractGeminiText(data) || 'تمت قراءة الملف بنجاح.',
+          matchedIds: [],
+          providerUsed: 'Gemini',
+          modelUsed: 'gemini-4-hydrogen',
+        });
+      }
+
+      return json({ error: 'تعذر معالجة نوع الملف المرسل.' }, 400);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'تعذر تحليل الملف المرفق.';
       if (isAiKeyRequiredError(err)) {
         return json({ error: message, code: 'AI_KEY_REQUIRED', needKey: true }, 503);
       }
@@ -2504,7 +3048,7 @@ ${prompt ? `\nملاحظة التاجر: ${prompt}\n` : ''}
         .slice(0, 60)
         .map(
           (p) =>
-            `ID="${p.id}" | الاسم: ${p.name} | التصنيف: ${p.category} | السعر: ${p.price} | الوصف: ${p.description}`,
+            `ID="${p.id}" | الاسم: ${p.name} | التصنيف: ${p.category} | السعر: ${p.price} | التوفر: ${Number(p.stock) > 0 ? 'متوفر (الكمية محدودة)' : 'غير متوفر حالياً'} | الوصف: ${p.description}`,
         )
         .join('\n');
 
@@ -2583,7 +3127,7 @@ ${catalogList}
             .slice(0, 50)
             .map(
               (p) =>
-                `- ${p.name} | التصنيف: ${p.category} | السعر: ${p.price} ${params.currency} | المتوفر: ${p.stock} قطعة | ${p.description}`,
+                `- ${p.name} | التصنيف: ${p.category} | السعر: ${p.price} ${params.currency} | التوفر: ${Number(p.stock) > 0 ? 'متوفر (الكمية محدودة)' : 'غير متوفر حالياً'} | ${p.description}`,
             )
             .join('\n')
         : 'المتجر قيد التجهيز حالياً ولا توجد منتجات مدرجة.';

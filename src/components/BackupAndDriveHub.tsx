@@ -6,8 +6,6 @@ import {
   Cloud,
   Download,
   ExternalLink,
-  Eye,
-  EyeOff,
   FileCode2,
   FileSpreadsheet,
   FileText,
@@ -167,8 +165,6 @@ export function BackupAndDriveHub({
   const [driveBusy, setDriveBusy] = useState(false);
   const [pendingDeleteFile, setPendingDeleteFile] = useState<DriveFileItem | null>(null);
 
-  const [unlockPassword, setUnlockPassword] = useState('');
-  const [showUnlockPassword, setShowUnlockPassword] = useState(false);
   const [unlockedBundle, setUnlockedBundle] = useState<ExportBundleResponse | null>(null);
   const [unlockBusy, setUnlockBusy] = useState(false);
 
@@ -362,19 +358,17 @@ export function BackupAndDriveHub({
     }
   };
 
-  const handleUnlockFullBundle = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!adminToken || !unlockPassword.trim() || unlockBusy) return;
+  const handlePrepareFullBundle = async () => {
+    if (!adminToken || unlockBusy) return;
     setUnlockBusy(true);
     setNotice(null);
     try {
       const res = await fetch('/api/admin/vault/export-bundle', {
-        method: 'POST',
+        method: 'GET',
         headers: {
-          'Content-Type': 'application/json',
           Authorization: `Bearer ${adminToken}`,
         },
-        body: JSON.stringify({ password: unlockPassword }),
+        cache: 'no-store',
       });
       if (res.status === 401) {
         onAdminSessionInvalid?.();
@@ -382,14 +376,12 @@ export function BackupAndDriveHub({
       }
       const data = (await res.json()) as ExportBundleResponse;
       if (!res.ok) {
-        throw new Error(data.error || 'تعذر فتح ملف التوكينات الكامل.');
+        throw new Error(data.error || 'تعذر تجهيز ملف التوكينات الكامل.');
       }
       setUnlockedBundle(data);
-      setUnlockPassword('');
-      setShowUnlockPassword(false);
       setNotice({
         type: 'ok',
-        text: 'تم التحقق من كلمة المرور وتجهيز الملف الكامل للتوكينات ومفاتيح API.',
+        text: 'تم تجهيز الملف الكامل للتوكينات ومفاتيح API بنجاح (أنت مسجّل كأدمن).',
       });
     } catch (err) {
       setNotice({
@@ -971,45 +963,27 @@ export function BackupAndDriveHub({
             </div>
           </div>
 
-          {/* Unlock Readable .env & .json Export */}
+          {/* Direct Passwordless Readable .env & .json Export for Signed-in Admin */}
           {!unlockedBundle ? (
-            <form
-              onSubmit={handleUnlockFullBundle}
-              className="p-4 border border-amber-300/70 dark:border-amber-800/60 bg-amber-50/40 dark:bg-amber-950/20 rounded-xl space-y-3"
-            >
-              <div className="text-xs font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
-                <Unlock className="w-3.5 h-3.5 text-amber-600" />
-                تصدير ملف التوكينات ومفاتيح API كامل مقروء (<span className="font-mono">.env</span> و<span className="font-mono">.json</span>)
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="relative flex-1 min-w-[200px]">
-                  <input
-                    required
-                    type={showUnlockPassword ? 'text' : 'password'}
-                    dir="ltr"
-                    value={unlockPassword}
-                    onChange={(e) => setUnlockPassword(e.target.value)}
-                    placeholder="أدخل كلمة مرور الأدمن للتأكيد"
-                    className="w-full pl-9 pr-3 py-2 text-xs font-mono bg-white dark:bg-slate-950 border border-stone-200 dark:border-slate-800 rounded-lg"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowUnlockPassword((p) => !p)}
-                    className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
-                    aria-label={showUnlockPassword ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
-                  >
-                    {showUnlockPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                  </button>
+            <div className="p-4 border border-teal-300/70 dark:border-teal-800/60 bg-teal-50/40 dark:bg-teal-950/20 rounded-xl flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-1">
+                <div className="text-xs font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                  <Unlock className="w-3.5 h-3.5 text-teal-600" />
+                  تصدير ملف التوكينات ومفاتيح API كامل مقروء (<span className="font-mono">.env</span> و<span className="font-mono">.json</span>)
                 </div>
-                <button
-                  type="submit"
-                  disabled={unlockBusy}
-                  className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 dark:bg-teal-700 hover:opacity-90 disabled:opacity-50 rounded-lg"
-                >
-                  {unlockBusy ? 'جاري التحقق...' : 'فتح وتجهيز الملف الكامل'}
-                </button>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  بمجرد دخولك كأدمن، يمكنك تجهيز وتنزيل كافة التوكينات والمفاتيح مباشرة بدون طلب كلمة مرور مرة أخرى.
+                </p>
               </div>
-            </form>
+              <button
+                type="button"
+                onClick={handlePrepareFullBundle}
+                disabled={unlockBusy}
+                className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 dark:bg-teal-700 hover:opacity-90 disabled:opacity-50 rounded-lg"
+              >
+                {unlockBusy ? 'جاري التجهيز...' : 'تجهيز وتنزيل الملف الكامل الآن'}
+              </button>
+            </div>
           ) : (
             <div className="p-4 border border-emerald-300 dark:border-emerald-800 bg-emerald-50/40 dark:bg-emerald-950/20 rounded-xl space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">

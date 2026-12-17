@@ -133,6 +133,7 @@ interface QuickAiKeyPromptCardProps {
   onKeyReady?: () => void | Promise<void>;
   onVaultChanged?: () => void | Promise<void>;
   onOpenStorefront?: () => void;
+  onOpenAdminLogin?: () => void;
 }
 
 export function QuickAiKeyPromptCard({
@@ -143,6 +144,7 @@ export function QuickAiKeyPromptCard({
   onKeyReady,
   onVaultChanged,
   onOpenStorefront,
+  onOpenAdminLogin,
 }: QuickAiKeyPromptCardProps) {
   const [selectedPresetId, setSelectedPresetId] = useState<string>('groq');
   const [apiKey, setApiKey] = useState('');
@@ -298,16 +300,28 @@ export function QuickAiKeyPromptCard({
             </button>
           )}
         </div>
-        {onOpenStorefront && (
-          <button
-            type="button"
-            onClick={onOpenStorefront}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-xl"
-          >
-            <Store className="w-3.5 h-3.5" />
-            تصفح كتالوج المتجر
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {onOpenAdminLogin && (
+            <button
+              type="button"
+              onClick={onOpenAdminLogin}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-xl"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              دخول الأدمن لإضافة أو إصلاح المفتاح
+            </button>
+          )}
+          {onOpenStorefront && (
+            <button
+              type="button"
+              onClick={onOpenStorefront}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-xl"
+            >
+              <Store className="w-3.5 h-3.5" />
+              تصفح كتالوج المتجر
+            </button>
+          )}
+        </div>
       </div>
     );
   }

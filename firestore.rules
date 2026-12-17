@@ -184,6 +184,40 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidInvoice(data, invoiceId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'invoiceNumber', 'customerName', 'customerPhone', 'customerAddress',
+          'paymentMethod', 'status', 'currency', 'subtotal', 'discount', 'shipping', 'taxPercent',
+          'totalAmount', 'itemsJson', 'notes', 'issuedAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'invoiceNumber', 'customerName', 'customerPhone', 'customerAddress',
+          'paymentMethod', 'status', 'currency', 'subtotal', 'discount', 'shipping', 'taxPercent',
+          'totalAmount', 'itemsJson', 'notes', 'issuedAtMs', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == invoiceId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 60
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 120
+        && data.customerPhone is string && data.customerPhone.size() <= 40
+        && data.customerAddress is string && data.customerAddress.size() <= 300
+        && data.paymentMethod in ['cash', 'transfer', 'card']
+        && data.status in ['draft', 'paid', 'unpaid']
+        && isValidCurrency(data.currency)
+        && data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 100000000
+        && data.discount is number && data.discount >= 0 && data.discount <= 100000000
+        && data.shipping is number && data.shipping >= 0 && data.shipping <= 10000000
+        && data.taxPercent is number && data.taxPercent >= 0 && data.taxPercent <= 100
+        && data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 100000000
+        && data.itemsJson is string && data.itemsJson.size() >= 2 && data.itemsJson.size() <= 15000
+        && data.notes is string && data.notes.size() <= 1000
+        && data.issuedAtMs is int && data.issuedAtMs >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     match /users/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
       allow list: if false;
@@ -313,9 +347,11 @@ service cloud.firestore {
         allow get: if isValidId(conversationId)
           && isValidId(messageId)
           && isOwner(existing().ownerId)
+          && exists(/databases/$(database)/documents/conversations/$(conversationId))
           && get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
         allow list: if isSignedIn()
           && existing().ownerId == request.auth.uid
+          && exists(/databases/$(database)/documents/conversations/$(conversationId))
           && get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
         allow create: if isVerifiedUser()
           && isValidId(conversationId)
@@ -352,6 +388,31 @@ service cloud.firestore {
         && isValidAdminVault(incoming(), userId)
         && incoming().updatedAt == request.time;
       allow delete: if isVerifiedUser() && isValidId(userId) && isOwner(userId);
+    }
+
+    match /invoices/{invoiceId} {
+      allow get: if isValidId(invoiceId) && isOwner(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(invoiceId)
+        && isValidInvoice(incoming(), invoiceId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(invoiceId)
+        && isOwner(existing().ownerId)
+        && isValidInvoice(incoming(), invoiceId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'invoiceNumber', 'customerName', 'customerPhone', 'customerAddress',
+          'paymentMethod', 'status', 'currency', 'subtotal', 'discount',
+          'shipping', 'taxPercent', 'totalAmount', 'itemsJson', 'notes',
+          'issuedAtMs', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() && isValidId(invoiceId) && isOwner(existing().ownerId);
     }
   }
 }

@@ -66,6 +66,7 @@ interface ChannelsAndOrdersViewProps {
   };
   onVaultChanged: () => Promise<void> | void;
   onAdminSessionInvalid?: () => void;
+  onIssueInvoiceFromOrder?: (order: StoreOrderItem) => void;
 }
 
 type ReplyTone = 'egyptian_warm' | 'egyptian_fast' | 'formal_warm';
@@ -178,6 +179,7 @@ export function ChannelsAndOrdersView({
   firebaseMetrics,
   onVaultChanged,
   onAdminSessionInvalid,
+  onIssueInvoiceFromOrder,
 }: ChannelsAndOrdersViewProps) {
   const [subTab, setSubTab] = useState<'replies' | 'channels' | 'orders' | 'vault'>('replies');
 
@@ -1485,6 +1487,7 @@ export function ChannelsAndOrdersView({
                   <th className="py-3 px-4">المنتجات</th>
                   <th className="py-3 px-4">الإجمالي</th>
                   <th className="py-3 px-4">الحالة</th>
+                  {onIssueInvoiceFromOrder && <th className="py-3 px-4">الفاتورة</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-100 dark:divide-slate-800 text-sm">
@@ -1519,6 +1522,17 @@ export function ChannelsAndOrdersView({
                         ))}
                       </select>
                     </td>
+                    {onIssueInvoiceFromOrder && (
+                      <td className="py-3.5 px-4 whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => onIssueInvoiceFromOrder(order)}
+                          className="px-3 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors"
+                        >
+                          إصدار فاتورة
+                        </button>
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>

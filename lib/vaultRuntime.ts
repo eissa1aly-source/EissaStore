@@ -1074,10 +1074,82 @@ export function resolveOrderedAiKeys(
   return merged;
 }
 
+export interface AiKeyTelemetryEntry {
+  usageCount?: number;
+  lastStatus?: AiKeyStatus;
+  lastError?: string;
+  lastCheckedAt?: number;
+}
+
+export function formatCleanAiErrorReason(rawError: string, status?: number): string {
+  const clean = (rawError || '').trim();
+  const lower = clean.toLowerCase();
+
+  if (
+    lower.includes('free tier is not available for this project') ||
+    lower.includes('set up billing') ||
+    lower.includes('billing')
+  ) {
+    return 'مفتاح Gemini يتطلب تفعيل الفوترة على هذا المشروع (غير متاح مجاناً هنا)';
+  }
+  if (
+    status === 401 ||
+    lower.includes('invalid_api_key') ||
+    lower.includes('invalid api key') ||
+    lower.includes('incorrect api key') ||
+    lower.includes('unauthorized') ||
+    lower.includes('api key not valid')
+  ) {
+    return 'مفتاح API غير صالح أو منتهي الصلاحية';
+  }
+  if (
+    status === 403 ||
+    lower.includes('1010') ||
+    lower.includes('permission_denied') ||
+    lower.includes('forbidden') ||
+    lower.includes('access denied')
+  ) {
+    return 'رفض المزود الوصول (403) — تحقق من صلاحية المفتاح أو تفعيل الحساب';
+  }
+  if (
+    status === 429 ||
+    lower.includes('429') ||
+    lower.includes('rate_limit') ||
+    lower.includes('rate limit') ||
+    lower.includes('quota') ||
+    lower.includes('resource_exhausted')
+  ) {
+    return 'تم استنفاد الحد المجاني مؤقتاً (429)';
+  }
+  if (
+    status === 404 ||
+    lower.includes('decommissioned') ||
+    lower.includes('model_not_found') ||
+    lower.includes('does not exist')
+  ) {
+    return 'النموذج المحدد غير متاح حالياً على هذا المزود';
+  }
+
+  // Extract concise message from JSON error payloads if present
+  try {
+    if (clean.startsWith('{')) {
+      const parsed = JSON.parse(clean) as { error?: { message?: string } };
+      if (parsed?.error?.message) {
+        return parsed.error.message.slice(0, 140);
+      }
+    }
+  } catch {
+    // fallback to truncated text
+  }
+
+  return (clean || (status ? `HTTP ${status}` : 'فشل الاتصال بالمزود')).slice(0, 140);
+}
+
 export function resolveAllAiCandidatesOrdered(
   preferredProvider: VaultAiProvider | 'auto',
   vault: VaultSecretsPayload,
   env: VaultEnvHints,
+  ephemeralTelemetry?: Map<string, AiKeyTelemetryEntry>,
 ): Array<{ record: VaultAiKeyRecord; isVault: boolean }> {
   const replaced = vault.replacedEnvIds || [];
   const customVars = vault.customVariables || [];
@@ -1099,23 +1171,46 @@ export function resolveAllAiCandidatesOrdered(
   } else if (preferredProvider === 'gemini') {
     combined = [...geminiList, ...groqList, ...compatList];
   } else {
-    // 'auto': prioritize healthy explicit Vault AI keys by priority, then free Groq/OpenAI-Compat, then Gemini
+    // 'auto': prioritize healthy explicit Vault AI keys, then free Groq/OpenAI-Compat, then Gemini
     combined = [...groqList, ...compatList, ...geminiList].sort((a, b) => {
-      const aErr = a.record.lastStatus === 'error' ? 1 : 0;
-      const bErr = b.record.lastStatus === 'error' ? 1 : 0;
+      const aStatus = (!a.isVault && ephemeralTelemetry?.get(a.record.id)?.lastStatus) || a.record.lastStatus;
+      const bStatus = (!b.isVault && ephemeralTelemetry?.get(b.record.id)?.lastStatus) || b.record.lastStatus;
+      const aErr = aStatus === 'error' ? 1 : 0;
+      const bErr = bStatus === 'error' ? 1 : 0;
       if (aErr !== bErr) return aErr - bErr;
       if (a.isVault !== b.isVault) return a.isVault ? -1 : 1;
+      if (a.record.provider !== b.record.provider) {
+        if (a.record.provider === 'gemini') return 1;
+        if (b.record.provider === 'gemini') return -1;
+      }
       return a.record.priority - b.record.priority;
     });
   }
 
   const seen = new Set<string>();
-  return combined.filter(({ record }) => {
-    const clean = record.apiKey.trim();
-    if (!clean || seen.has(clean)) return false;
-    seen.add(clean);
-    return true;
-  });
+  return combined
+    .filter(({ record }) => {
+      const clean = record.apiKey.trim();
+      if (!clean || seen.has(clean)) return false;
+      seen.add(clean);
+      return true;
+    })
+    .map((entry) => {
+      if (!entry.isVault && ephemeralTelemetry) {
+        const tel = ephemeralTelemetry.get(entry.record.id);
+        if (tel?.lastStatus) {
+          return {
+            ...entry,
+            record: {
+              ...entry.record,
+              lastStatus: tel.lastStatus,
+              lastError: tel.lastError ?? entry.record.lastError,
+            },
+          };
+        }
+      }
+      return entry;
+    });
 }
 
 export function inferVisionModelsForRecord(record: VaultAiKeyRecord): string[] {
@@ -1166,7 +1261,13 @@ export function extractCleanJsonFromAiText(rawText: string): string {
 
 export async function testAiKeyReachability(
   record: VaultAiKeyRecord,
-): Promise<{ ok: boolean; status: AiKeyStatus; latencyMs: number; message: string }> {
+): Promise<{
+  ok: boolean;
+  status: AiKeyStatus;
+  latencyMs: number;
+  message: string;
+  suggestedModel?: string;
+}> {
   const started = Date.now();
   try {
     if (record.provider === 'gemini') {
@@ -1190,36 +1291,60 @@ export async function testAiKeyReachability(
       record.provider === 'groq'
         ? 'https://api.groq.com/openai/v1'
         : validateCustomAiBaseUrl(record.baseUrl || '');
-    const res = await fetch(`${base}/models`, {
-      headers: { Authorization: `Bearer ${record.apiKey}` },
-    });
+
+    const candidateModels = getFallbackChatModelsForRecord(record);
+    const primaryModel = candidateModels[0] || (record.provider === 'groq' ? 'llama-3.3-70b-versatile' : 'gpt-4o-mini');
+
+    const ping = await callOpenAiCompatibleChat(
+      record.apiKey,
+      record.provider === 'groq' ? 'groq' : base,
+      primaryModel,
+      [{ role: 'user', content: 'ping' }],
+      { maxTokens: 4, temperature: 0 },
+    );
     const latencyMs = Date.now() - started;
-    if (res.status === 404 || res.status === 405) {
-      const fallbackModel =
-        record.model || (record.provider === 'groq' ? 'llama-3.3-70b-versatile' : 'gpt-4o-mini');
-      const ping = await callOpenAiCompatibleChat(
-        record.apiKey,
-        record.provider === 'groq' ? 'groq' : base,
-        fallbackModel,
-        [{ role: 'user', content: 'ping' }],
-        { maxTokens: 4, temperature: 0 },
-      );
-      const pingLatency = Date.now() - started;
-      if (ping.ok) {
-        return { ok: true, status: 'healthy', latencyMs: pingLatency, message: 'المفتاح متصل ويعمل بنجاح.' };
-      }
-      if (ping.status === 429) {
-        return { ok: false, status: 'rate_limited', latencyMs: pingLatency, message: 'تم استنفاد الحصة مؤقتاً (429).' };
-      }
-      return { ok: false, status: 'error', latencyMs: pingLatency, message: ping.error || 'فشل التحقق.' };
+    if (ping.ok) {
+      return { ok: true, status: 'healthy', latencyMs, message: `المفتاح متصل ويعمل بنجاح (${primaryModel}).` };
     }
-    if (res.status === 429) {
+
+    if (ping.status === 401 || ping.status === 403) {
+      return { ok: false, status: 'error', latencyMs, message: ping.error || `رفض الخادم المفتاح (${ping.status}).` };
+    }
+
+    // If the configured model was decommissioned/404/400, try fallback free models on the same key
+    if (ping.status === 400 || ping.status === 404 || ping.status === 422) {
+      for (const altModel of candidateModels.slice(1, 5)) {
+        const altPing = await callOpenAiCompatibleChat(
+          record.apiKey,
+          record.provider === 'groq' ? 'groq' : base,
+          altModel,
+          [{ role: 'user', content: 'ping' }],
+          { maxTokens: 4, temperature: 0 },
+        );
+        if (altPing.ok) {
+          return {
+            ok: true,
+            status: 'healthy',
+            latencyMs: Date.now() - started,
+            message: `المفتاح متصل ويعمل بنجاح عبر النموذج البديل (${altModel}).`,
+            suggestedModel: altModel,
+          };
+        }
+      }
+    }
+
+    if (ping.status === 429) {
       return { ok: false, status: 'rate_limited', latencyMs, message: 'تم استنفاد الحصة مؤقتاً (429).' };
     }
-    if (!res.ok) {
-      return { ok: false, status: 'error', latencyMs, message: `فشل التحقق (${res.status}).` };
+
+    const modelsRes = await fetch(`${base}/models`, {
+      headers: { Authorization: `Bearer ${record.apiKey}` },
+    }).catch(() => null);
+    if (modelsRes && (modelsRes.status === 401 || modelsRes.status === 403)) {
+      return { ok: false, status: 'error', latencyMs, message: `رفض الخادم المفتاح (${modelsRes.status}).` };
     }
-    return { ok: true, status: 'healthy', latencyMs, message: 'المفتاح متصل ويعمل بنجاح.' };
+
+    return { ok: false, status: 'error', latencyMs, message: ping.error || 'فشل التحقق من النموذج.' };
   } catch (err) {
     return {
       ok: false,
@@ -1249,6 +1374,7 @@ export async function callOpenAiCompatibleChat(
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Authorization: `Bearer ${apiKey}`,
+    'User-Agent': 'EissaAlyStore/1.0',
   };
   if (cleanBase.includes('openrouter.ai')) {
     headers['X-Title'] = 'Eissa Aly Store';
@@ -2086,7 +2212,8 @@ ${params.catalogText}
 1. ${toneDirective}
 2. خاطب ${params.customerName} بحب واهتمام صادق يجعل العميل يشعر بالراحة والأمان والتعاون الكامل.
 3. كن ذكياً في قراءة نية العميل: اذكر السعر والتوفر والميزة الأساسية للمنتج بدقة، وإذا كان المنتج المطلوب غير متوفر اقترح بذكاء ولطف أقرب بديل حقيقي من القائمة، أو اشرح تفاصيل الشحن/الطلب بوضوح يريح بال العميل.
-4. ادعُ العميل بلطف وبأسلوب يبعث على الراحة لتأكيد طلبه أو إرسال الاسم والعنوان ورقم الموبايل لتجهيز الأوردر له فوراً.`;
+4. ممنوع تماماً ذكر أي أرقام أو أعداد دقيقة للكمية الموجودة في المخزون؛ إذا كان المنتج متاحاً قل للعميل دائماً أن «الكمية محدودة» (وإذا نفد قل «غير متوفر حالياً»).
+5. ادعُ العميل بلطف وبأسلوب يبعث على الراحة لتأكيد طلبه أو إرسال الاسم والعنوان ورقم الموبايل لتجهيز الأوردر له فوراً.`;
 }
 
 function escapeEnvValue(val: string): string {
@@ -2939,5 +3066,702 @@ export function buildAdminVaultRevealPayload(
     hostEnvSecrets,
   };
 }
+
+export interface FreeAiModelCatalogEntry {
+  id: string;
+  providerId: string;
+  providerType: VaultAiProvider;
+  providerLabel: string;
+  displayName: string;
+  kind: 'chat' | 'vision' | 'audio';
+  supportsVision?: boolean;
+  freeTierNote: string;
+  recommended?: boolean;
+}
+
+export type FreeModelProbeStatus = 'working' | 'rate_limited' | 'failed' | 'no_key' | 'untested';
+
+export interface FreeModelProbeResult extends FreeAiModelCatalogEntry {
+  status: FreeModelProbeStatus;
+  latencyMs?: number;
+  error?: string;
+  isLiveListed?: boolean;
+  isActiveOnKey?: boolean;
+}
+
+export interface FreeProviderModelsSummary {
+  providerId: string;
+  providerType: VaultAiProvider;
+  providerLabel: string;
+  baseUrl?: string;
+  hasKey: boolean;
+  activeKeyId?: string;
+  activeKeyLabel?: string;
+  currentModel?: string;
+  liveListedCount: number;
+  workingCount: number;
+  failedCount: number;
+  models: FreeModelProbeResult[];
+}
+
+export const FREE_AI_MODELS_CATALOG: FreeAiModelCatalogEntry[] = [
+  // Groq Free Tier Models
+  {
+    id: 'llama-3.3-70b-versatile',
+    providerId: 'groq',
+    providerType: 'groq',
+    providerLabel: 'Groq (مجاني سريع)',
+    displayName: 'Llama 3.3 · 70B Versatile',
+    kind: 'chat',
+    freeTierNote: 'الأفضل للعربية والردود الدقيقة مجاناً',
+    recommended: true,
+  },
+  {
+    id: 'llama-3.1-8b-instant',
+    providerId: 'groq',
+    providerType: 'groq',
+    providerLabel: 'Groq (مجاني سريع)',
+    displayName: 'Llama 3.1 · 8B Instant',
+    kind: 'chat',
+    freeTierNote: 'استجابة فورية وحصة يومية كبيرة',
+  },
+  {
+    id: 'meta-llama/llama-4-scout-17b-16e-instruct',
+    providerId: 'groq',
+    providerType: 'groq',
+    providerLabel: 'Groq (مجاني سريع)',
+    displayName: 'Llama 4 Scout · 17B (صور + دردشة)',
+    kind: 'vision',
+    supportsVision: true,
+    freeTierNote: 'يدعم تحليل الصور والدردشة مجاناً على Groq',
+    recommended: true,
+  },
+  {
+    id: 'meta-llama/llama-4-maverick-17b-128e-instruct',
+    providerId: 'groq',
+    providerType: 'groq',
+    providerLabel: 'Groq (مجاني سريع)',
+    displayName: 'Llama 4 Maverick · 17B (متقدم + صور)',
+    kind: 'vision',
+    supportsVision: true,
+    freeTierNote: 'نموذج Llama 4 متقدم لفهم الصور والنصوص',
+  },
+  {
+    id: 'openai/gpt-oss-120b',
+    providerId: 'groq',
+    providerType: 'groq',
+    providerLabel: 'Groq (مجاني سريع)',
+    displayName: 'OpenAI GPT-OSS · 120B',
+    kind: 'chat',
+    freeTierNote: 'نموذج مفتوح كبير من OpenAI عبر Groq مجاناً',
+  },
+  {
+    id: 'openai/gpt-oss-20b',
+    providerId: 'groq',
+    providerType: 'groq',
+    providerLabel: 'Groq (مجاني سريع)',
+    displayName: 'OpenAI GPT-OSS · 20B',
+    kind: 'chat',
+    freeTierNote: 'سريع وخفيف ومجاني على Groq',
+  },
+  {
+    id: 'qwen/qwen3-32b',
+    providerId: 'groq',
+    providerType: 'groq',
+    providerLabel: 'Groq (مجاني سريع)',
+    displayName: 'Qwen 3 · 32B',
+    kind: 'chat',
+    freeTierNote: 'ممتاز في التحليل والمنطق مجاناً على Groq',
+  },
+  {
+    id: 'whisper-large-v3-turbo',
+    providerId: 'groq',
+    providerType: 'groq',
+    providerLabel: 'Groq (مجاني سريع)',
+    displayName: 'Whisper Large V3 Turbo (صوت)',
+    kind: 'audio',
+    freeTierNote: 'للبحث الصوتي وتفريغ الميكروفون بالعربية مجاناً',
+  },
+  // OpenRouter Free (:free)
+  {
+    id: 'meta-llama/llama-3.3-70b-instruct:free',
+    providerId: 'openrouter',
+    providerType: 'openai_compatible',
+    providerLabel: 'OpenRouter (:free)',
+    displayName: 'Llama 3.3 70B (:free)',
+    kind: 'chat',
+    freeTierNote: 'مجاني بالكامل عبر OpenRouter',
+    recommended: true,
+  },
+  {
+    id: 'google/gemma-3-27b-it:free',
+    providerId: 'openrouter',
+    providerType: 'openai_compatible',
+    providerLabel: 'OpenRouter (:free)',
+    displayName: 'Gemma 3 27B (:free + صور)',
+    kind: 'vision',
+    supportsVision: true,
+    freeTierNote: 'يدعم الصور والعربية مجاناً',
+  },
+  {
+    id: 'deepseek/deepseek-chat-v3-0324:free',
+    providerId: 'openrouter',
+    providerType: 'openai_compatible',
+    providerLabel: 'OpenRouter (:free)',
+    displayName: 'DeepSeek V3 (:free)',
+    kind: 'chat',
+    freeTierNote: 'ذكي جداً في التحليل والتجارة مجاناً',
+  },
+  {
+    id: 'qwen/qwen2.5-vl-72b-instruct:free',
+    providerId: 'openrouter',
+    providerType: 'openai_compatible',
+    providerLabel: 'OpenRouter (:free)',
+    displayName: 'Qwen 2.5 VL 72B (:free + صور)',
+    kind: 'vision',
+    supportsVision: true,
+    freeTierNote: 'قراءة النصوص والأكواد من الصور مجاناً',
+  },
+  // Cerebras
+  {
+    id: 'llama-3.3-70b',
+    providerId: 'cerebras',
+    providerType: 'openai_compatible',
+    providerLabel: 'Cerebras (مجاني)',
+    displayName: 'Llama 3.3 70B (Cerebras)',
+    kind: 'chat',
+    freeTierNote: 'سرعة فائقة وحصة مجانية يومية',
+    recommended: true,
+  },
+  {
+    id: 'llama3.1-8b',
+    providerId: 'cerebras',
+    providerType: 'openai_compatible',
+    providerLabel: 'Cerebras (مجاني)',
+    displayName: 'Llama 3.1 8B (Cerebras)',
+    kind: 'chat',
+    freeTierNote: 'نموذج خفيف احتياطي مجاني',
+  },
+  {
+    id: 'qwen-3-32b',
+    providerId: 'cerebras',
+    providerType: 'openai_compatible',
+    providerLabel: 'Cerebras (مجاني)',
+    displayName: 'Qwen 3 32B (Cerebras)',
+    kind: 'chat',
+    freeTierNote: 'نموذج Qwen مجاني على Cerebras',
+  },
+  // SambaNova
+  {
+    id: 'Meta-Llama-3.3-70B-Instruct',
+    providerId: 'sambanova',
+    providerType: 'openai_compatible',
+    providerLabel: 'SambaNova (مجاني + صور)',
+    displayName: 'Llama 3.3 70B (SambaNova)',
+    kind: 'chat',
+    freeTierNote: 'مجاني مع رصيد تجريبي مستمر',
+    recommended: true,
+  },
+  {
+    id: 'Llama-3.2-11B-Vision-Instruct',
+    providerId: 'sambanova',
+    providerType: 'openai_compatible',
+    providerLabel: 'SambaNova (مجاني + صور)',
+    displayName: 'Llama 3.2 11B Vision',
+    kind: 'vision',
+    supportsVision: true,
+    freeTierNote: 'يدعم البحث بالصور مجاناً',
+  },
+  // Mistral
+  {
+    id: 'mistral-small-latest',
+    providerId: 'mistral',
+    providerType: 'openai_compatible',
+    providerLabel: 'Mistral AI (مجاني + صور)',
+    displayName: 'Mistral Small Latest',
+    kind: 'chat',
+    freeTierNote: 'باقة تجريبية مجانية سريعة',
+    recommended: true,
+  },
+  {
+    id: 'pixtral-12b-2409',
+    providerId: 'mistral',
+    providerType: 'openai_compatible',
+    providerLabel: 'Mistral AI (مجاني + صور)',
+    displayName: 'Pixtral 12B (صور)',
+    kind: 'vision',
+    supportsVision: true,
+    freeTierNote: 'نموذج صور مجاني من Mistral',
+  },
+  // Hugging Face
+  {
+    id: 'Qwen/Qwen2.5-72B-Instruct',
+    providerId: 'huggingface',
+    providerType: 'openai_compatible',
+    providerLabel: 'Hugging Face (مجاني)',
+    displayName: 'Qwen 2.5 72B Instruct',
+    kind: 'chat',
+    freeTierNote: 'يعمل بحساب Hugging Face المجاني',
+    recommended: true,
+  },
+  {
+    id: 'Qwen/Qwen2.5-VL-7B-Instruct',
+    providerId: 'huggingface',
+    providerType: 'openai_compatible',
+    providerLabel: 'Hugging Face (مجاني)',
+    displayName: 'Qwen 2.5 VL 7B (صور)',
+    kind: 'vision',
+    supportsVision: true,
+    freeTierNote: 'يدعم قراءة الصور مجاناً',
+  },
+  // NVIDIA NIM
+  {
+    id: 'meta/llama-3.3-70b-instruct',
+    providerId: 'nvidia',
+    providerType: 'openai_compatible',
+    providerLabel: 'NVIDIA NIM (مجاني)',
+    displayName: 'Llama 3.3 70B (NVIDIA NIM)',
+    kind: 'chat',
+    freeTierNote: 'رصيد مجاني للمطورين من NVIDIA',
+    recommended: true,
+  },
+  // Together AI
+  {
+    id: 'meta-llama/Llama-3.3-70B-Instruct-Turbo-Free',
+    providerId: 'together',
+    providerType: 'openai_compatible',
+    providerLabel: 'Together AI (مجاني)',
+    displayName: 'Llama 3.3 70B Turbo Free',
+    kind: 'chat',
+    freeTierNote: 'مجاني عبر Together AI',
+    recommended: true,
+  },
+  // Google Gemini
+  {
+    id: 'gemini-4-hydrogen',
+    providerId: 'gemini',
+    providerType: 'gemini',
+    providerLabel: 'Google Gemini (اختياري)',
+    displayName: 'Gemini Flash (متعدد الوسائط)',
+    kind: 'vision',
+    supportsVision: true,
+    freeTierNote: 'يدعم الصور والصوت والفيديو',
+  },
+];
+
+export function identifyPresetIdForRecord(record: VaultAiKeyRecord): string {
+  if (record.provider === 'groq') return 'groq';
+  if (record.provider === 'gemini') return 'gemini';
+  const base = (record.baseUrl || '').toLowerCase();
+  if (base.includes('groq.com')) return 'groq';
+  if (base.includes('openrouter.ai')) return 'openrouter';
+  if (base.includes('cerebras.ai')) return 'cerebras';
+  if (base.includes('sambanova.ai')) return 'sambanova';
+  if (base.includes('mistral.ai')) return 'mistral';
+  if (base.includes('huggingface.co')) return 'huggingface';
+  if (base.includes('nvidia.com')) return 'nvidia';
+  if (base.includes('together.xyz')) return 'together';
+  if (base.includes('fireworks.ai')) return 'fireworks';
+  if (base.includes('deepseek.com')) return 'deepseek';
+  return 'openai_compatible';
+}
+
+export function getFallbackChatModelsForRecord(
+  record: VaultAiKeyRecord,
+  requestedModel?: string,
+): string[] {
+  const presetId = identifyPresetIdForRecord(record);
+  const catalogChatModels = FREE_AI_MODELS_CATALOG.filter(
+    (m) => m.providerId === presetId && m.kind !== 'audio',
+  ).map((m) => m.id);
+
+  const list: string[] = [];
+  if (requestedModel && requestedModel.trim()) {
+    list.push(requestedModel.trim());
+  }
+  if (record.model && record.model.trim()) {
+    list.push(record.model.trim());
+  }
+  list.push(...catalogChatModels);
+
+  if (list.length === 0) {
+    list.push(record.provider === 'groq' ? 'llama-3.3-70b-versatile' : 'gpt-4o-mini');
+  }
+  return Array.from(new Set(list));
+}
+
+export async function fetchProviderLiveModelIds(
+  record: VaultAiKeyRecord,
+): Promise<{ ok: boolean; modelIds: string[]; status: number; error?: string }> {
+  try {
+    if (record.provider === 'gemini') {
+      const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=20', {
+        headers: { 'x-goog-api-key': record.apiKey },
+      });
+      if (!res.ok) {
+        return { ok: false, modelIds: [], status: res.status, error: `HTTP ${res.status}` };
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        models?: Array<{ name?: string }>;
+      };
+      const ids = (data.models || [])
+        .map((m) => (m.name || '').replace(/^models\//, ''))
+        .filter(Boolean);
+      return { ok: true, modelIds: ids, status: 200 };
+    }
+
+    const base =
+      record.provider === 'groq'
+        ? 'https://api.groq.com/openai/v1'
+        : validateCustomAiBaseUrl(record.baseUrl || '');
+    const res = await fetch(`${base}/models`, {
+      headers: {
+        Authorization: `Bearer ${record.apiKey}`,
+        'User-Agent': 'EissaAlyStore/1.0',
+      },
+    });
+    if (!res.ok) {
+      return { ok: false, modelIds: [], status: res.status, error: `HTTP ${res.status}` };
+    }
+    const data = (await res.json().catch(() => ({}))) as {
+      data?: Array<{ id?: string; pricing?: { prompt?: string; completion?: string } }>;
+    };
+    let rows = Array.isArray(data.data) ? data.data : [];
+    if (base.includes('openrouter.ai')) {
+      rows = rows.filter(
+        (m) =>
+          (m.id || '').endsWith(':free') ||
+          (m.pricing?.prompt === '0' && m.pricing?.completion === '0'),
+      );
+    }
+    const ids = rows.map((m) => (m.id || '').trim()).filter(Boolean);
+    return { ok: true, modelIds: ids, status: 200 };
+  } catch (err) {
+    return {
+      ok: false,
+      modelIds: [],
+      status: 500,
+      error: err instanceof Error ? err.message : 'تعذر جلب قائمة النماذج.',
+    };
+  }
+}
+
+export async function probeSingleFreeModel(
+  record: VaultAiKeyRecord,
+  modelId: string,
+  kind: 'chat' | 'vision' | 'audio',
+  liveIds?: string[],
+): Promise<{ status: FreeModelProbeStatus; latencyMs: number; error?: string }> {
+  const started = Date.now();
+  if (kind === 'audio') {
+    if (liveIds && liveIds.length > 0) {
+      const present = liveIds.includes(modelId);
+      return {
+        status: present ? 'working' : 'failed',
+        latencyMs: Date.now() - started,
+        error: present ? undefined : 'نموذج الصوت غير مدرج في قائمة الحساب حالياً.',
+      };
+    }
+    return { status: 'untested', latencyMs: 0 };
+  }
+
+  if (record.provider === 'gemini') {
+    const check = await testAiKeyReachability(record);
+    return {
+      status: check.ok ? 'working' : check.status === 'rate_limited' ? 'rate_limited' : 'failed',
+      latencyMs: check.latencyMs,
+      error: check.ok ? undefined : check.message,
+    };
+  }
+
+  const base =
+    record.provider === 'groq'
+      ? 'https://api.groq.com/openai/v1'
+      : record.baseUrl || '';
+  if (!base) {
+    return { status: 'failed', latencyMs: 0, error: 'رابط المزود غير مضبوط.' };
+  }
+
+  const out = await callOpenAiCompatibleChat(
+    record.apiKey,
+    base,
+    modelId,
+    [{ role: 'user', content: 'Say OK' }],
+    { maxTokens: 4, temperature: 0 },
+  );
+  const latencyMs = Date.now() - started;
+  if (out.ok) {
+    return { status: 'working', latencyMs };
+  }
+  if (out.status === 429) {
+    return { status: 'rate_limited', latencyMs, error: out.error || 'تجاوز حد الطلبات المجاني (429)' };
+  }
+  return { status: 'failed', latencyMs, error: out.error || `HTTP ${out.status}` };
+}
+
+export async function probeFreeModelsCatalog(
+  vault: VaultSecretsPayload,
+  env: VaultEnvHints,
+  options: {
+    providerId?: string;
+    probeLive?: boolean;
+    ephemeralTelemetry?: Map<string, AiKeyTelemetryEntry>;
+  } = {},
+): Promise<{
+  probedAt: string;
+  providers: FreeProviderModelsSummary[];
+  totals: { totalModels: number; working: number; failed: number; configuredProviders: number };
+}> {
+  const allCandidates = resolveAllAiCandidatesOrdered(
+    'auto',
+    vault,
+    env,
+    options.ephemeralTelemetry,
+  );
+  const keyByPreset = new Map<string, VaultAiKeyRecord>();
+  for (const { record } of allCandidates) {
+    const pid = identifyPresetIdForRecord(record);
+    if (!keyByPreset.has(pid)) {
+      keyByPreset.set(pid, record);
+    }
+  }
+
+  // Group known free providers first + any custom openai_compatible keys
+  const basePresets = FREE_AI_PROVIDER_PRESETS.filter(
+    (p) => p.id !== 'fireworks' && p.id !== 'deepseek',
+  );
+  const targetPresets = options.providerId
+    ? basePresets.filter((p) => p.id === options.providerId)
+    : basePresets;
+
+  const summaries: FreeProviderModelsSummary[] = [];
+
+  for (const preset of targetPresets) {
+    const activeKey = keyByPreset.get(preset.id);
+    const catalogModels = FREE_AI_MODELS_CATALOG.filter((m) => m.providerId === preset.id);
+
+    let liveIds: string[] = [];
+    let liveFetchError: string | undefined;
+    if (activeKey && options.probeLive) {
+      const listed = await fetchProviderLiveModelIds(activeKey);
+      if (listed.ok) {
+        liveIds = listed.modelIds;
+      } else {
+        liveFetchError = listed.error;
+      }
+    }
+
+    // Merge catalog models + top live models returned by provider API (for Groq / OpenRouter)
+    const knownIds = new Set(catalogModels.map((m) => m.id));
+    const extraLiveEntries: FreeAiModelCatalogEntry[] = [];
+    for (const lid of liveIds.slice(0, 14)) {
+      if (knownIds.has(lid)) continue;
+      if (/guard|tts|playai|whisper|distil-whisper|embedding/i.test(lid) && !/whisper-large-v3/i.test(lid)) {
+        continue;
+      }
+      knownIds.add(lid);
+      extraLiveEntries.push({
+        id: lid,
+        providerId: preset.id,
+        providerType: preset.provider,
+        providerLabel: preset.label,
+        displayName: lid,
+        kind: /vision|vl|pixtral|llama-4|gemma-3/i.test(lid) ? 'vision' : 'chat',
+        supportsVision: /vision|vl|pixtral|llama-4|gemma-3/i.test(lid),
+        freeTierNote: 'نموذج مكتشف مباشرة من حساب المزود',
+      });
+    }
+
+    const mergedEntries = [...catalogModels, ...extraLiveEntries];
+    const probeResults: FreeModelProbeResult[] = [];
+
+    if (!activeKey) {
+      for (const entry of mergedEntries) {
+        probeResults.push({
+          ...entry,
+          status: 'no_key',
+          isLiveListed: false,
+          isActiveOnKey: false,
+        });
+      }
+    } else if (!options.probeLive) {
+      for (const entry of mergedEntries) {
+        probeResults.push({
+          ...entry,
+          status:
+            activeKey.lastStatus === 'error'
+              ? 'untested'
+              : activeKey.model === entry.id && activeKey.lastStatus === 'healthy'
+                ? 'working'
+                : 'untested',
+          isLiveListed: false,
+          isActiveOnKey: activeKey.model === entry.id || (!activeKey.model && entry.id === preset.chatModel),
+        });
+      }
+    } else {
+      // Probe with small concurrency batch to stay fast and avoid 429 burst
+      const batchSize = 3;
+      for (let i = 0; i < mergedEntries.length; i += batchSize) {
+        const chunk = mergedEntries.slice(i, i + batchSize);
+        const resChunk = await Promise.all(
+          chunk.map(async (entry) => {
+            const isListed = liveIds.length === 0 ? undefined : liveIds.includes(entry.id);
+            if (liveFetchError && (liveFetchError.includes('401') || liveFetchError.includes('403'))) {
+              return {
+                ...entry,
+                status: 'failed' as FreeModelProbeStatus,
+                error: 'مفتاح API غير صالح أو منتهي الصلاحية.',
+                isLiveListed: false,
+                isActiveOnKey: activeKey.model === entry.id,
+              };
+            }
+            const r = await probeSingleFreeModel(activeKey, entry.id, entry.kind, liveIds);
+            return {
+              ...entry,
+              status: r.status,
+              latencyMs: r.latencyMs,
+              error: r.error,
+              isLiveListed: isListed,
+              isActiveOnKey: activeKey.model === entry.id || (!activeKey.model && entry.id === preset.chatModel),
+            };
+          }),
+        );
+        probeResults.push(...resChunk);
+      }
+    }
+
+    summaries.push({
+      providerId: preset.id,
+      providerType: preset.provider,
+      providerLabel: preset.label,
+      baseUrl: preset.baseUrl,
+      hasKey: Boolean(activeKey),
+      activeKeyId: activeKey?.id,
+      activeKeyLabel: activeKey?.label,
+      currentModel: activeKey?.model || preset.chatModel,
+      liveListedCount: liveIds.length,
+      workingCount: probeResults.filter((m) => m.status === 'working').length,
+      failedCount: probeResults.filter((m) => m.status === 'failed' || m.status === 'rate_limited').length,
+      models: probeResults,
+    });
+  }
+
+  // Also include custom OpenAI-compatible keys that don't match standard presets
+  if (!options.providerId || options.providerId === 'openai_compatible') {
+    for (const [pid, rec] of keyByPreset.entries()) {
+      if (pid !== 'openai_compatible') continue;
+      const modelId = rec.model || 'gpt-4o-mini';
+      let probe: FreeModelProbeResult = {
+        id: modelId,
+        providerId: 'openai_compatible',
+        providerType: 'openai_compatible',
+        providerLabel: rec.label,
+        displayName: modelId,
+        kind: 'chat',
+        freeTierNote: rec.baseUrl || 'OpenAI-Compatible',
+        status: rec.lastStatus === 'healthy' ? 'working' : 'untested',
+        isActiveOnKey: true,
+      };
+      if (options.probeLive) {
+        const res = await probeSingleFreeModel(rec, modelId, 'chat');
+        probe = {
+          ...probe,
+          status: res.status,
+          latencyMs: res.latencyMs,
+          error: res.error,
+        };
+      }
+      summaries.push({
+        providerId: rec.id,
+        providerType: 'openai_compatible',
+        providerLabel: rec.label,
+        baseUrl: rec.baseUrl,
+        hasKey: true,
+        activeKeyId: rec.id,
+        activeKeyLabel: rec.label,
+        currentModel: modelId,
+        liveListedCount: 1,
+        workingCount: probe.status === 'working' ? 1 : 0,
+        failedCount: probe.status === 'failed' ? 1 : 0,
+        models: [probe],
+      });
+    }
+  }
+
+  const allModels = summaries.flatMap((s) => s.models);
+  return {
+    probedAt: new Date().toISOString(),
+    providers: summaries,
+    totals: {
+      totalModels: allModels.length,
+      working: allModels.filter((m) => m.status === 'working').length,
+      failed: allModels.filter((m) => m.status === 'failed' || m.status === 'rate_limited').length,
+      configuredProviders: summaries.filter((s) => s.hasKey).length,
+    },
+  };
+}
+
+export async function findBestWorkingModelForRecord(
+  record: VaultAiKeyRecord,
+): Promise<{
+  ok: boolean;
+  workingModel?: string;
+  latencyMs: number;
+  message: string;
+}> {
+  const started = Date.now();
+  if (record.provider === 'gemini') {
+    const check = await testAiKeyReachability(record);
+    return {
+      ok: check.ok,
+      workingModel: check.ok ? record.model || 'gemini-4-hydrogen' : undefined,
+      latencyMs: check.latencyMs,
+      message: check.message,
+    };
+  }
+
+  const models = getFallbackChatModelsForRecord(record);
+  const base =
+    record.provider === 'groq'
+      ? 'https://api.groq.com/openai/v1'
+      : record.baseUrl || '';
+  if (!base) {
+    return { ok: false, latencyMs: 0, message: 'رابط المزود غير مضبوط.' };
+  }
+
+  let lastErr = 'لم ينجح أي نموذج مجاني على هذا المفتاح.';
+  for (const modelId of models) {
+    const res = await callOpenAiCompatibleChat(
+      record.apiKey,
+      base,
+      modelId,
+      [{ role: 'user', content: 'Say OK' }],
+      { maxTokens: 4, temperature: 0 },
+    );
+    if (res.ok) {
+      return {
+        ok: true,
+        workingModel: modelId,
+        latencyMs: Date.now() - started,
+        message: `تم التحقق وإصلاح المفتاح على النموذج الشغال: ${modelId}`,
+      };
+    }
+    if (res.status === 401 || res.status === 403) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - started,
+        message: `المفتاح نفسه مرفوض من المزود (${res.status}) — الصق مفتاحاً جديداً للإصلاح.`,
+      };
+    }
+    lastErr = res.error || `HTTP ${res.status}`;
+  }
+
+  return {
+    ok: false,
+    latencyMs: Date.now() - started,
+    message: lastErr,
+  };
+}
+
 
 

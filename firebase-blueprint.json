@@ -149,6 +149,33 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "encryptedBlob", "updatedAt"]
+    },
+    "StoreInvoice": {
+      "title": "StoreInvoice",
+      "description": "An official sales invoice issued from the admin commerce studio.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "invoiceNumber": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "customerPhone": { "type": "string", "minLength": 0, "maxLength": 40 },
+        "customerAddress": { "type": "string", "minLength": 0, "maxLength": 300 },
+        "paymentMethod": { "type": "string", "enum": ["cash", "transfer", "card"] },
+        "status": { "type": "string", "enum": ["draft", "paid", "unpaid"] },
+        "currency": { "type": "string", "enum": ["EGP", "SAR", "USD"] },
+        "subtotal": { "type": "number" },
+        "discount": { "type": "number" },
+        "shipping": { "type": "number" },
+        "taxPercent": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "itemsJson": { "type": "string", "minLength": 2, "maxLength": 15000 },
+        "notes": { "type": "string", "minLength": 0, "maxLength": 1000 },
+        "issuedAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "invoiceNumber", "customerName", "customerPhone", "customerAddress", "paymentMethod", "status", "currency", "subtotal", "discount", "shipping", "taxPercent", "totalAmount", "itemsJson", "notes", "issuedAtMs", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -187,6 +214,10 @@
     "/adminVaults/{userId}": {
       "schema": { "$ref": "#/entities/AdminVault" },
       "description": "AES-256-GCM encrypted admin vault ciphertext."
+    },
+    "/invoices/{invoiceId}": {
+      "schema": { "$ref": "#/entities/StoreInvoice" },
+      "description": "Official invoices issued from the admin commerce studio."
     }
   }
 }

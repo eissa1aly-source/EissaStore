@@ -179,6 +179,9 @@ export const SCHEMA_LIMITS = {
   ITEMS_SUMMARY_MAX: 1000,
   INQUIRY_MSG_MAX: 2000,
   INQUIRY_REPLY_MAX: 4000,
+  INVOICE_NUMBER_MAX: 60,
+  INVOICE_ITEMS_JSON_MAX: 15000,
+  INVOICE_NOTES_MAX: 1000,
 } as const;
 
 export function generateSafeId(prefix: string): string {
@@ -243,6 +246,40 @@ export interface CustomerInquiryItem {
   customerMessage: string;
   aiReply: string;
   status: 'draft' | 'replied';
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export type InvoicePaymentMethod = 'cash' | 'transfer' | 'card';
+export type InvoiceStatus = 'draft' | 'paid' | 'unpaid';
+
+export interface InvoiceLineItem {
+  id: string;
+  productId?: string;
+  name: string;
+  sku?: string;
+  quantity: number;
+  unitPrice: number;
+}
+
+export interface StoreInvoiceItem {
+  id: string;
+  ownerId: string;
+  invoiceNumber: string;
+  customerName: string;
+  customerPhone: string;
+  customerAddress: string;
+  paymentMethod: InvoicePaymentMethod;
+  status: InvoiceStatus;
+  currency: StoreCurrency;
+  subtotal: number;
+  discount: number;
+  shipping: number;
+  taxPercent: number;
+  totalAmount: number;
+  items: InvoiceLineItem[];
+  notes: string;
+  issuedAtMs: number;
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -803,18 +840,21 @@ export async function createCloudConversation(params: {
   id: string;
   ownerId: string;
   title: string;
-  provider: AiProvider;
+  provider: AiProvider | 'openai_compatible';
   model: string;
   lastMessagePreview: string;
 }): Promise<void> {
   const path = `conversations/${params.id}`;
+  const firestoreProvider: 'gemini' | 'groq' = params.provider === 'groq' ? 'groq' : 'gemini';
+  const safeModel =
+    (params.model || '').trim().slice(0, SCHEMA_LIMITS.MODEL_MAX) || 'gemini-4-hydrogen';
   try {
     await setDoc(doc(db, 'conversations', params.id), {
       id: params.id,
       ownerId: params.ownerId,
       title: params.title.trim().slice(0, SCHEMA_LIMITS.TITLE_MAX) || 'محادثة جديدة',
-      provider: params.provider,
-      model: params.model.slice(0, SCHEMA_LIMITS.MODEL_MAX),
+      provider: firestoreProvider,
+      model: safeModel,
       messageCount: 0,
       lastMessagePreview: params.lastMessagePreview.trim().slice(0, SCHEMA_LIMITS.PREVIEW_MAX),
       createdAt: serverTimestamp(),
@@ -831,11 +871,15 @@ export async function saveCloudMessage(params: {
   ownerId: string;
   role: 'user' | 'assistant';
   text: string;
-  provider: AiProvider;
+  provider: AiProvider | 'openai_compatible';
   model: string;
   newMessageCount: number;
 }): Promise<void> {
   const msgPath = `conversations/${params.conversationId}/messages/${params.id}`;
+  const firestoreProvider: 'gemini' | 'groq' = params.provider === 'groq' ? 'groq' : 'gemini';
+  const safeModel =
+    (params.model || '').trim().slice(0, SCHEMA_LIMITS.MODEL_MAX) || 'gemini-4-hydrogen';
+  const safeCount = Math.max(0, Math.min(Math.floor(Number(params.newMessageCount) || 0), 5000));
   try {
     await setDoc(doc(db, 'conversations', params.conversationId, 'messages', params.id), {
       id: params.id,
@@ -843,15 +887,15 @@ export async function saveCloudMessage(params: {
       ownerId: params.ownerId,
       role: params.role,
       text: params.text.trim().slice(0, SCHEMA_LIMITS.MESSAGE_MAX) || '...',
-      provider: params.provider,
-      model: params.model.slice(0, SCHEMA_LIMITS.MODEL_MAX),
+      provider: firestoreProvider,
+      model: safeModel,
       createdAt: serverTimestamp(),
     });
 
     await updateDoc(doc(db, 'conversations', params.conversationId), {
-      provider: params.provider,
-      model: params.model.slice(0, SCHEMA_LIMITS.MODEL_MAX),
-      messageCount: Math.min(params.newMessageCount, 5000),
+      provider: firestoreProvider,
+      model: safeModel,
+      messageCount: safeCount,
       lastMessagePreview: params.text.trim().slice(0, SCHEMA_LIMITS.PREVIEW_MAX),
       updatedAt: serverTimestamp(),
     });
@@ -949,5 +993,124 @@ export async function saveEncryptedAdminVault(uid: string, encryptedBlob: string
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+// Invoices CRUD
+export async function fetchUserInvoices(uid: string): Promise<StoreInvoiceItem[]> {
+  const path = 'invoices';
+  try {
+    const q = query(
+      collection(db, path),
+      where('ownerId', '==', uid),
+      orderBy('createdAt', 'desc'),
+      limit(100),
+    );
+    const snapshot = await getDocs(q);
+    return snapshot.docs.map((d) => {
+      const data = d.data();
+      let parsedItems: InvoiceLineItem[] = [];
+      try {
+        const raw = JSON.parse(String(data.itemsJson || '[]'));
+        if (Array.isArray(raw)) {
+          parsedItems = raw.map((it, idx) => ({
+            id: String(it.id || `line_${idx}`),
+            productId: it.productId ? String(it.productId) : undefined,
+            name: String(it.name || 'صنف'),
+            sku: it.sku ? String(it.sku) : '',
+            quantity: Math.max(1, Number(it.quantity) || 1),
+            unitPrice: Math.max(0, Number(it.unitPrice) || 0),
+          }));
+        }
+      } catch {
+        parsedItems = [];
+      }
+      return {
+        id: d.id,
+        ownerId: String(data.ownerId || uid),
+        invoiceNumber: String(data.invoiceNumber || d.id),
+        customerName: String(data.customerName || 'عميل'),
+        customerPhone: String(data.customerPhone || ''),
+        customerAddress: String(data.customerAddress || ''),
+        paymentMethod: ['cash', 'transfer', 'card'].includes(data.paymentMethod)
+          ? (data.paymentMethod as InvoicePaymentMethod)
+          : 'cash',
+        status: ['draft', 'paid', 'unpaid'].includes(data.status)
+          ? (data.status as InvoiceStatus)
+          : 'paid',
+        currency: ['EGP', 'SAR', 'USD'].includes(data.currency)
+          ? (data.currency as StoreCurrency)
+          : 'EGP',
+        subtotal: Math.max(0, Number(data.subtotal) || 0),
+        discount: Math.max(0, Number(data.discount) || 0),
+        shipping: Math.max(0, Number(data.shipping) || 0),
+        taxPercent: Math.max(0, Math.min(100, Number(data.taxPercent) || 0)),
+        totalAmount: Math.max(0, Number(data.totalAmount) || 0),
+        items: parsedItems,
+        notes: String(data.notes || ''),
+        issuedAtMs: Number(data.issuedAtMs) || timestampToMs(data.createdAt),
+        createdAtMs: timestampToMs(data.createdAt),
+        updatedAtMs: timestampToMs(data.updatedAt),
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function saveCloudInvoice(
+  invoice: Omit<StoreInvoiceItem, 'createdAtMs' | 'updatedAtMs'>,
+  isNew: boolean,
+): Promise<void> {
+  const path = `invoices/${invoice.id}`;
+  const cleanItems = invoice.items.slice(0, 80).map((it) => ({
+    id: it.id,
+    ...(it.productId ? { productId: it.productId } : {}),
+    name: it.name.trim().slice(0, SCHEMA_LIMITS.PRODUCT_NAME_MAX) || 'صنف',
+    ...(it.sku ? { sku: it.sku.trim().slice(0, SCHEMA_LIMITS.SKU_MAX) } : {}),
+    quantity: Math.max(1, Number(it.quantity) || 1),
+    unitPrice: Math.max(0, Number(it.unitPrice) || 0),
+  }));
+  const serializedItems = JSON.stringify(cleanItems).slice(0, SCHEMA_LIMITS.INVOICE_ITEMS_JSON_MAX);
+  const payload = {
+    invoiceNumber: invoice.invoiceNumber.trim().slice(0, SCHEMA_LIMITS.INVOICE_NUMBER_MAX) || 'INV-1',
+    customerName: invoice.customerName.trim().slice(0, SCHEMA_LIMITS.CUSTOMER_NAME_MAX) || 'عميل نقدي',
+    customerPhone: invoice.customerPhone.trim().slice(0, SCHEMA_LIMITS.PHONE_MAX),
+    customerAddress: invoice.customerAddress.trim().slice(0, SCHEMA_LIMITS.ADDRESS_MAX),
+    paymentMethod: invoice.paymentMethod,
+    status: invoice.status,
+    currency: invoice.currency,
+    subtotal: Math.max(0, Number(invoice.subtotal) || 0),
+    discount: Math.max(0, Number(invoice.discount) || 0),
+    shipping: Math.max(0, Number(invoice.shipping) || 0),
+    taxPercent: Math.max(0, Math.min(100, Number(invoice.taxPercent) || 0)),
+    totalAmount: Math.max(0, Number(invoice.totalAmount) || 0),
+    itemsJson: serializedItems.length >= 2 ? serializedItems : '[]',
+    notes: invoice.notes.trim().slice(0, SCHEMA_LIMITS.INVOICE_NOTES_MAX),
+    issuedAtMs: Math.max(0, Math.floor(Number(invoice.issuedAtMs) || Date.now())),
+    updatedAt: serverTimestamp(),
+  };
+  try {
+    if (isNew) {
+      await setDoc(doc(db, 'invoices', invoice.id), {
+        id: invoice.id,
+        ownerId: invoice.ownerId,
+        ...payload,
+        createdAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(doc(db, 'invoices', invoice.id), payload);
+    }
+  } catch (error) {
+    handleFirestoreError(error, isNew ? OperationType.CREATE : OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteCloudInvoice(invoiceId: string): Promise<void> {
+  const path = `invoices/${invoiceId}`;
+  try {
+    await deleteDoc(doc(db, 'invoices', invoiceId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }

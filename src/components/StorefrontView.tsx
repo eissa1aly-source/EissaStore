@@ -456,15 +456,13 @@ export function StorefrontView({
                 <Share2 className="w-4 h-4" />
                 مشاركة المتجر
               </button>
-              {isAdmin && (
-                <button
-                  type="button"
-                  onClick={onOpenAssistant}
-                  className="text-sm font-medium text-teal-700 dark:text-teal-400 hover:underline px-2 py-2 whitespace-nowrap"
-                >
-                  رفع ملفات للمساعد الذكي
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={onOpenAssistant}
+                className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-teal-800 dark:text-teal-200 bg-white dark:bg-slate-900 border border-teal-300 dark:border-teal-800 hover:border-teal-600 rounded-xl transition-colors whitespace-nowrap"
+              >
+                {isAdmin ? 'رفع ملفات للمساعد الذكي' : 'اسأل مساعد التسوق (صوت / ملف / صورة)'}
+              </button>
             </div>
           </div>
 
@@ -527,6 +525,14 @@ export function StorefrontView({
               >
                 <Camera className="w-4 h-4 text-teal-700 dark:text-teal-400" />
                 بحث بصورة
+              </button>
+
+              <button
+                type="button"
+                onClick={onOpenAssistant}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-teal-800 dark:text-teal-200 bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 hover:border-teal-600 rounded-xl transition-colors whitespace-nowrap"
+              >
+                المساعد الذكي
               </button>
 
               <button
@@ -712,7 +718,11 @@ export function StorefrontView({
                         <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                           <span>{product.category}</span>
                           <span>
-                            {product.stock > 0 ? `متوفر (${product.stock})` : 'نفد المخزون'}
+                            {product.stock > 0
+                              ? isAdmin
+                                ? `متوفر (${product.stock})`
+                                : 'الكمية محدودة'
+                              : 'نفد المخزون'}
                           </span>
                         </div>
                         <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 line-clamp-1">
@@ -818,7 +828,11 @@ export function StorefrontView({
                   {activeProduct.description}
                 </p>
                 <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                  المخزون المتاح: {activeProduct.stock} قطعة
+                  {activeProduct.stock > 0
+                    ? isAdmin
+                      ? `المخزون المتاح: ${activeProduct.stock} قطعة`
+                      : 'الحالة: متوفر (الكمية محدودة)'
+                    : 'الحالة: نفد المخزون حالياً'}
                 </div>
               </div>
 
